@@ -1,0 +1,13 @@
+[package]
+name = "rc-server"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+rc-protocol.workspace = true
+rc-crypto.workspace = true
+rc-net.workspace = true
+tokio.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

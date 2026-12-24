@@ -1,0 +1,12 @@
+[package]
+name = "rc-crypto"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+chacha20poly1305.workspace = true
+blake3.workspace = true
+rand.workspace = true
+zeroize.workspace = true
+base64.workspace = true
+thiserror.workspace = true

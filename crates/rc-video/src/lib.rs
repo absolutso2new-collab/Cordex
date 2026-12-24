@@ -1,0 +1,564 @@
+#![forbid(unsafe_code)]
+
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{anyhow, Context, Result};
+use bytes::Bytes;
+use rc_protocol::{short_peer_id, StreamMeta, VideoCodec, VideoFrameHeader};
+use serde::{Deserialize, Serialize};
+use tokio::io::AsyncReadExt;
+use tokio::process::Command;
+use tokio::sync::Notify;
+use tracing::{info, warn};
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum GpuVendor {
+    Nvidia,
+    Amd,
+    Intel,
+    Cpu,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VideoCapabilities {
+    pub ffmpeg_path: Option<String>,
+    pub vendor: GpuVendor,
+    pub encoder_h264: String,
+    pub has_ddagrab: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StreamConfig {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub bitrate_kbps: u32,
+    pub monitor_index: u32,
+    pub window_title: Option<String>,
+    pub capture_audio: bool,
+}
+
+impl Default for StreamConfig {
+    fn default() -> Self {
+        Self {
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            bitrate_kbps: 8000,
+            monitor_index: 0,
+            window_title: None,
+            capture_audio: false,
+        }
+    }
+}
+
+/// Locate ffmpeg binary in PATH or local Cordex directory without flashing a console.
+pub fn find_ffmpeg() -> Option<PathBuf> {
+    let mut cmd = std::process::Command::new("where");
+    cmd.arg("ffmpeg").stdout(Stdio::piped()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    if let Ok(out) = cmd.output() {
+        if out.status.success() {
+            if let Some(first) = String::from_utf8_lossy(&out.stdout).lines().next() {
+                let p = PathBuf::from(first.trim());
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let bundled = PathBuf::from(&local)
+            .join("Cordex")
+            .join("ffmpeg")
+            .join("ffmpeg.exe");
+        if bundled.is_file() {
+            return Some(bundled);
+        }
+    }
+    None
+}
+
+/// Probe hardware GPU encoders and DXGI capture support.
+pub fn detect_capabilities() -> VideoCapabilities {
+    let Some(ffmpeg) = find_ffmpeg() else {
+        return VideoCapabilities {
+            ffmpeg_path: None,
+            vendor: GpuVendor::Cpu,
+            encoder_h264: "libx264".into(),
+            has_ddagrab: false,
+        };
+    };
+
+    let encoders_out = run_hidden_sync(&ffmpeg, &["-hide_banner", "-encoders"]).unwrap_or_default();
+    let filters_out = run_hidden_sync(&ffmpeg, &["-hide_banner", "-filters"]).unwrap_or_default();
+    let has_ddagrab = filters_out.contains("ddagrab");
+
+    let candidates = [
+        (GpuVendor::Nvidia, "h264_nvenc"),
+        (GpuVendor::Amd, "h264_amf"),
+        (GpuVendor::Intel, "h264_qsv"),
+    ];
+
+    for (vendor, enc) in candidates {
+        if encoders_out.contains(enc) && probe_encoder(&ffmpeg, enc) {
+            return VideoCapabilities {
+                ffmpeg_path: Some(ffmpeg.to_string_lossy().into_owned()),
+                vendor,
+                encoder_h264: enc.into(),
+                has_ddagrab,
+            };
+        }
+    }
+
+    VideoCapabilities {
+        ffmpeg_path: Some(ffmpeg.to_string_lossy().into_owned()),
+        vendor: GpuVendor::Cpu,
+        encoder_h264: "libx264".into(),
+        has_ddagrab,
+    }
+}
+
+fn run_hidden_sync(bin: &Path, args: &[&str]) -> Option<String> {
+    let mut cmd = std::process::Command::new(bin);
+    cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = cmd.output().ok()?;
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn probe_encoder(ffmpeg: &Path, encoder: &str) -> bool {
+    let mut cmd = std::process::Command::new(ffmpeg);
+    cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=black:s=256x256:r=30:d=0.05",
+        "-pix_fmt",
+        "nv12",
+        "-frames:v",
+        "1",
+        "-c:v",
+        encoder,
+        "-f",
+        "null",
+        "-",
+    ])
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.status().map(|s| s.success()).unwrap_or(false)
+}
+
+/// Active screen capture + hardware H.264 Annex-B streamer with Watch-on-Demand support.
+pub struct ScreenStreamer {
+    stop_flag: Arc<AtomicBool>,
+    viewer_count: Arc<AtomicU32>,
+    wake: Arc<Notify>,
+    meta: StreamMeta,
+}
+
+impl Drop for ScreenStreamer {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+impl ScreenStreamer {
+    pub fn meta(&self) -> StreamMeta {
+        self.meta.clone()
+    }
+
+    pub fn set_viewer_count(&self, count: u32) {
+        self.viewer_count.store(count, Ordering::Relaxed);
+        self.wake.notify_waiters();
+    }
+
+    pub fn stop(&self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+        self.wake.notify_waiters();
+    }
+
+    pub fn start<F>(
+        caps: VideoCapabilities,
+        cfg: StreamConfig,
+        my_peer_id: String,
+        mut on_frame: F,
+    ) -> Result<Self>
+    where
+        F: FnMut(VideoFrameHeader, Bytes) + Send + 'static,
+    {
+        let ffmpeg_path = caps
+            .ffmpeg_path
+            .clone()
+            .ok_or_else(|| anyhow!("FFmpeg не найден. Установите FFmpeg для захвата экрана."))?;
+
+        let fps = cfg.fps.clamp(15, 60);
+        let bitrate = cfg.bitrate_kbps.clamp(1000, 30000);
+        let width = cfg.width.clamp(640, 3840) & !1;
+        let height = cfg.height.clamp(360, 2160) & !1;
+
+        let meta = StreamMeta {
+            width,
+            height,
+            fps,
+            codec: VideoCodec::H264,
+            has_audio: false,
+            bitrate_kbps: bitrate,
+        };
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let viewer_count = Arc::new(AtomicU32::new(1));
+        let wake = Arc::new(Notify::new());
+        let stop_clone = stop_flag.clone();
+        let viewers_clone = viewer_count.clone();
+        let wake_clone = wake.clone();
+        let streamer_short = short_peer_id(&my_peer_id);
+
+        tokio::spawn(async move {
+            let mut frame_id: u32 = 0;
+            let start_ts = Instant::now();
+            let mut fast_failures: u32 = 0;
+            let mut use_ddagrab = caps.has_ddagrab;
+
+            while !stop_clone.load(Ordering::SeqCst) {
+                if viewers_clone.load(Ordering::Relaxed) == 0 {
+                    tokio::select! {
+                        _ = wake_clone.notified() => {}
+                        _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                    }
+                    continue;
+                }
+
+                let launch_ts = Instant::now();
+                let mut cmd = Command::new(&ffmpeg_path);
+                cmd.kill_on_drop(true)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null());
+                #[cfg(windows)]
+                {
+                    cmd.creation_flags(CREATE_NO_WINDOW);
+                }
+
+                let mut args: Vec<String> = vec![
+                    "-hide_banner".into(),
+                    "-loglevel".into(),
+                    "error".into(),
+                    "-fflags".into(),
+                    "nobuffer".into(),
+                    "-flags".into(),
+                    "low_delay".into(),
+                ];
+
+                if let Some(ref title) = cfg.window_title {
+                    args.extend([
+                        "-f".into(),
+                        "gdigrab".into(),
+                        "-framerate".into(),
+                        fps.to_string(),
+                        "-i".into(),
+                        format!("title={title}"),
+                        "-vf".into(),
+                        format!("scale={width}:{height}:flags=fast_bilinear,format=nv12"),
+                    ]);
+                } else if use_ddagrab {
+                    args.extend([
+                        "-f".into(),
+                        "lavfi".into(),
+                        "-i".into(),
+                        format!(
+                            "ddagrab=framerate={fps}:output_idx={}:draw_mouse=1:output_fmt=bgra,hwdownload,format=bgra,scale={width}:{height}:flags=fast_bilinear,format=nv12",
+                            cfg.monitor_index
+                        ),
+                    ]);
+                } else {
+                    args.extend([
+                        "-f".into(),
+                        "gdigrab".into(),
+                        "-framerate".into(),
+                        fps.to_string(),
+                        "-i".into(),
+                        "desktop".into(),
+                        "-vf".into(),
+                        format!("scale={width}:{height}:flags=fast_bilinear,format=nv12"),
+                    ]);
+                }
+
+                let gop = (fps * 2).to_string();
+                let br = format!("{bitrate}k");
+                let buf = format!("{}k", bitrate / 2);
+
+                match caps.vendor {
+                    GpuVendor::Nvidia => {
+                        args.extend([
+                            "-c:v".into(),
+                            "h264_nvenc".into(),
+                            "-profile:v".into(),
+                            "main".into(),
+                            "-preset".into(),
+                            "p4".into(),
+                            "-tune".into(),
+                            "ull".into(),
+                            "-rc".into(),
+                            "cbr".into(),
+                            "-b:v".into(),
+                            br.clone(),
+                            "-maxrate".into(),
+                            br,
+                            "-bufsize".into(),
+                            buf,
+                            "-bf".into(),
+                            "0".into(),
+                            "-g".into(),
+                            gop,
+                        ]);
+                    }
+                    GpuVendor::Amd => {
+                        // In ultralowlatency usage AMF disables B-frames natively; passing -bf 0 fails on some drivers
+                        args.extend([
+                            "-c:v".into(),
+                            "h264_amf".into(),
+                            "-profile:v".into(),
+                            "main".into(),
+                            "-usage".into(),
+                            "ultralowlatency".into(),
+                            "-quality".into(),
+                            "speed".into(),
+                            "-rc".into(),
+                            "cbr".into(),
+                            "-b:v".into(),
+                            br.clone(),
+                            "-maxrate".into(),
+                            br,
+                            "-bufsize".into(),
+                            buf,
+                            "-g".into(),
+                            gop,
+                            "-header_insertion_mode".into(),
+                            "idr".into(),
+                        ]);
+                    }
+                    GpuVendor::Intel => {
+                        args.extend([
+                            "-c:v".into(),
+                            "h264_qsv".into(),
+                            "-profile:v".into(),
+                            "main".into(),
+                            "-preset".into(),
+                            "veryfast".into(),
+                            "-async_depth".into(),
+                            "1".into(),
+                            "-look_ahead".into(),
+                            "0".into(),
+                            "-b:v".into(),
+                            br.clone(),
+                            "-maxrate".into(),
+                            br,
+                            "-bufsize".into(),
+                            buf,
+                            "-bf".into(),
+                            "0".into(),
+                            "-g".into(),
+                            gop,
+                        ]);
+                    }
+                    GpuVendor::Cpu => {
+                        args.extend([
+                            "-c:v".into(),
+                            "libx264".into(),
+                            "-profile:v".into(),
+                            "main".into(),
+                            "-preset".into(),
+                            "ultrafast".into(),
+                            "-tune".into(),
+                            "zerolatency".into(),
+                            "-b:v".into(),
+                            br.clone(),
+                            "-maxrate".into(),
+                            br,
+                            "-bufsize".into(),
+                            buf,
+                            "-bf".into(),
+                            "0".into(),
+                            "-g".into(),
+                            gop,
+                        ]);
+                    }
+                }
+
+                args.extend(["-f".into(), "h264".into(), "pipe:1".into()]);
+                cmd.args(&args);
+
+                let Ok(mut child) = cmd.spawn().context("spawn ffmpeg capture") else {
+                    warn!("Failed to spawn ffmpeg screen capture");
+                    break;
+                };
+                info!("Screen capture started via {}", caps.encoder_h264);
+
+                let Some(mut stdout) = child.stdout.take() else {
+                    break;
+                };
+
+                let mut read_buf = vec![0u8; 64 * 1024];
+                let mut acc = Vec::with_capacity(256 * 1024);
+                let mut last_sps: Option<Vec<u8>> = None;
+                let mut last_pps: Option<Vec<u8>> = None;
+
+                while !stop_clone.load(Ordering::SeqCst)
+                    && viewers_clone.load(Ordering::Relaxed) > 0
+                {
+                    let n = tokio::select! {
+                        _ = wake_clone.notified() => {
+                            if stop_clone.load(Ordering::SeqCst) || viewers_clone.load(Ordering::Relaxed) == 0 {
+                                break;
+                            }
+                            continue;
+                        }
+                        res = stdout.read(&mut read_buf) => match res {
+                            Ok(0) => break,
+                            Ok(n) => n,
+                            Err(_) => break,
+                        }
+                    };
+
+                    if acc.len() + n > 8 * 1024 * 1024 {
+                        acc.clear();
+                    }
+                    acc.extend_from_slice(&read_buf[..n]);
+
+                    while let Some((nal, nal_type)) = pop_next_nal(&mut acc) {
+                        match nal_type {
+                            7 => {
+                                last_sps = Some(nal);
+                                continue;
+                            }
+                            8 => {
+                                last_pps = Some(nal);
+                                continue;
+                            }
+                            // Skip non-VCL AUD (9), SEI (6), filler (12) so WebCodecs never chokes
+                            6 | 9 | 12 => continue,
+                            _ => {}
+                        }
+
+                        let is_idr = nal_type == 5;
+                        let payload = if is_idr {
+                            let sps_len = last_sps.as_ref().map(|v| v.len()).unwrap_or(0);
+                            let pps_len = last_pps.as_ref().map(|v| v.len()).unwrap_or(0);
+                            let mut full = Vec::with_capacity(sps_len + pps_len + nal.len());
+                            if let Some(ref sps) = last_sps {
+                                full.extend_from_slice(sps);
+                            }
+                            if let Some(ref pps) = last_pps {
+                                full.extend_from_slice(pps);
+                            }
+                            full.extend_from_slice(&nal);
+                            Bytes::from(full)
+                        } else {
+                            Bytes::from(nal)
+                        };
+
+                        frame_id = frame_id.wrapping_add(1);
+                        let header = VideoFrameHeader {
+                            streamer_short,
+                            frame_id,
+                            timestamp_us: start_ts.elapsed().as_micros() as u64,
+                            is_keyframe: is_idr,
+                            codec: VideoCodec::H264,
+                            payload_len: payload.len() as u32,
+                        };
+                        on_frame(header, payload);
+                    }
+                }
+
+                let _ = child.kill().await;
+
+                // Protect against tight respawn spin-loop if ddagrab/encoder fails immediately
+                if !stop_clone.load(Ordering::SeqCst)
+                    && viewers_clone.load(Ordering::Relaxed) > 0
+                {
+                    if launch_ts.elapsed() < Duration::from_secs(2) {
+                        fast_failures += 1;
+                        if use_ddagrab && fast_failures == 1 {
+                            warn!("ddagrab exited immediately, falling back to gdigrab");
+                            use_ddagrab = false;
+                            continue;
+                        }
+                        if fast_failures >= 5 {
+                            warn!("FFmpeg failed 5 times quickly, stopping screen capture");
+                            break;
+                        }
+                        let backoff = Duration::from_millis(500 * (1 << fast_failures.min(3)));
+                        tokio::time::sleep(backoff).await;
+                    } else {
+                        fast_failures = 0;
+                    }
+                }
+            }
+            info!("Screen capture stopped");
+        });
+
+        Ok(Self {
+            stop_flag,
+            viewer_count,
+            wake,
+            meta,
+        })
+    }
+}
+
+/// Extract one complete Annex-B NAL unit when the following start code is present.
+/// Returns `(nal_with_start_code, nal_unit_type)`.
+fn pop_next_nal(buf: &mut Vec<u8>) -> Option<(Vec<u8>, u8)> {
+    let first = find_start_code(buf, 0)?;
+    if first.0 > 0 {
+        buf.drain(..first.0);
+    }
+    let second = find_start_code(buf, first.1)?;
+    let nal: Vec<u8> = buf.drain(..second.0).collect();
+    let header_byte = nal.get(first.1).copied().unwrap_or(0);
+    let nal_type = header_byte & 0x1F;
+    Some((nal, nal_type))
+}
+
+fn find_start_code(buf: &[u8], from: usize) -> Option<(usize, usize)> {
+    if buf.len() < from + 3 {
+        return None;
+    }
+    let mut i = from;
+    while i + 3 <= buf.len() {
+        if buf[i] == 0 && buf[i + 1] == 0 {
+            if buf[i + 2] == 1 {
+                return Some((i, 3));
+            }
+            if i + 4 <= buf.len() && buf[i + 2] == 0 && buf[i + 3] == 1 {
+                return Some((i, 4));
+            }
+        }
+        i += 1;
+    }
+    None
+}

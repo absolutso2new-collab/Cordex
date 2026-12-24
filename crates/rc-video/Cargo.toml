@@ -1,0 +1,12 @@
+[package]
+name = "rc-video"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+rc-protocol.workspace = true
+tokio.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+bytes.workspace = true
+tracing.workspace = true

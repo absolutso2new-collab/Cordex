@@ -1,0 +1,19 @@
+[package]
+name = "rc-net"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+rc-protocol.workspace = true
+rc-crypto.workspace = true
+iroh.workspace = true
+mdns-sd.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+bincode.workspace = true
+base64.workspace = true
+bytes.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+tracing.workspace = true

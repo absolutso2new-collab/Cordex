@@ -1,0 +1,14 @@
+[package]
+name = "rc-audio"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+rc-protocol.workspace = true
+cpal.workspace = true
+nnnoiseless.workspace = true
+mousiki.workspace = true
+bytes.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+tracing.workspace = true
