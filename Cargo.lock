@@ -645,7 +645,7 @@ dependencies = [
 
 [[package]]
 name = "cordex"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4186,7 +4186,7 @@ checksum = "20675572f6f24e9e76ef639bc5552774ed45f1c30e2951e1e99c59888861c539"
 
 [[package]]
 name = "rc-audio"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -4200,7 +4200,7 @@ dependencies = [
 
 [[package]]
 name = "rc-crypto"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -4212,7 +4212,7 @@ dependencies = [
 
 [[package]]
 name = "rc-net"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4231,7 +4231,7 @@ dependencies = [
 
 [[package]]
 name = "rc-protocol"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "bincode",
  "serde",
@@ -4240,7 +4240,7 @@ dependencies = [
 
 [[package]]
 name = "rc-server"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "rc-crypto",
@@ -4253,7 +4253,7 @@ dependencies = [
 
 [[package]]
 name = "rc-video"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "bytes",

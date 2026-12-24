@@ -5,7 +5,7 @@ use std::time::Duration;
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use rc_audio::{list_audio_devices, AudioDeviceInfo, AudioSettings, VoiceEngine};
 use rc_net::{host_room, join_room, NetCommand, NetEvent};
-use rc_protocol::{ChatMessage, PeerInfo, StreamMeta};
+use rc_protocol::{ChatAttachment, ChatMessage, PeerInfo, StreamMeta};
 use rc_video::{detect_capabilities, ScreenStreamer, StreamConfig, VideoCapabilities};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -81,6 +81,7 @@ struct AppState {
     video_caps: Mutex<VideoCapabilities>,
     session: Arc<Mutex<Option<ActiveSession>>>,
     next_session_id: AtomicU64,
+    connect_gen: AtomicU64,
     default_audio: Mutex<AudioSettings>,
 }
 
@@ -103,11 +104,12 @@ async fn cmd_host_room(
     room_name: String,
     nickname: String,
 ) -> Result<RoomSnapshotPayload, String> {
+    let gen = state.connect_gen.fetch_add(1, Ordering::SeqCst) + 1;
     cleanup_session(&state);
     let handle = host_room(room_name, nickname)
         .await
         .map_err(|e| format!("{e:#}"))?;
-    attach_room_session(app, &state, handle).await
+    attach_room_session(app, &state, handle, gen).await
 }
 
 #[tauri::command]
@@ -117,11 +119,12 @@ async fn cmd_join_room(
     invite_code: String,
     nickname: String,
 ) -> Result<RoomSnapshotPayload, String> {
+    let gen = state.connect_gen.fetch_add(1, Ordering::SeqCst) + 1;
     cleanup_session(&state);
     let handle = join_room(invite_code, nickname)
         .await
         .map_err(|e| format!("{e:#}"))?;
-    attach_room_session(app, &state, handle).await
+    attach_room_session(app, &state, handle, gen).await
 }
 
 fn cleanup_session(state: &AppState) {
@@ -146,7 +149,12 @@ async fn attach_room_session(
     app: AppHandle,
     state: &AppState,
     mut handle: rc_net::RoomHandle,
+    gen: u64,
 ) -> Result<RoomSnapshotPayload, String> {
+    if state.connect_gen.load(Ordering::SeqCst) != gen {
+        let _ = handle.cmd_tx.send(NetCommand::Disconnect);
+        return Err("Подключение отменено".into());
+    }
     let snapshot = match tokio::time::timeout(Duration::from_secs(5), handle.event_rx.recv()).await
     {
         Ok(Ok(NetEvent::Connected {
@@ -330,6 +338,7 @@ async fn attach_room_session(
 
 #[tauri::command]
 fn cmd_leave_room(state: State<'_, AppState>) {
+    state.connect_gen.fetch_add(1, Ordering::SeqCst);
     cleanup_session(&state);
 }
 
@@ -338,12 +347,88 @@ fn cmd_send_chat(
     state: State<'_, AppState>,
     text: String,
     reply_to: Option<u64>,
+    attachment: Option<ChatAttachment>,
 ) -> Result<(), String> {
     let g = state.session.lock().map_err(|_| "Lock error")?;
     let s = g.as_ref().ok_or("Не подключено к комнате")?;
     s.cmd_tx
-        .send(NetCommand::SendChat { text, reply_to })
+        .send(NetCommand::SendChat {
+            text,
+            reply_to,
+            attachment,
+        })
         .map_err(|_| "Канал закрыт".into())
+}
+
+#[tauri::command]
+fn cmd_save_attachment(
+    app: AppHandle,
+    name: String,
+    data_b64: String,
+) -> Result<String, String> {
+    if data_b64.len() > rc_protocol::MAX_CONTROL_FRAME_BYTES {
+        return Err("Файл превышает допустимый размер".into());
+    }
+    let raw = B64.decode(&data_b64).map_err(|_| "Некорректные данные файла")?;
+    let base_name = std::path::Path::new(&name)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file.bin");
+    let cleaned: String = base_name
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+        .take(120)
+        .collect();
+    let trimmed = cleaned.trim_matches(|c| c == '.' || c == ' ');
+    let stem_upper = std::path::Path::new(trimmed)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    let is_reserved = matches!(
+        stem_upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL"
+            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+            | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+    );
+    let safe_name = if trimmed.is_empty() || trimmed == "." || trimmed == ".." || is_reserved {
+        "file.bin".to_string()
+    } else {
+        trimmed.to_string()
+    };
+
+    let dir = app
+        .path()
+        .download_dir()
+        .unwrap_or_else(|_| std::env::temp_dir())
+        .join("Cordex_Files");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+
+    use std::io::Write;
+    for attempt in 0u32..1000 {
+        let candidate_name = if attempt == 0 {
+            safe_name.clone()
+        } else {
+            format!("{attempt}_{safe_name}")
+        };
+        let dest = dir.join(&candidate_name);
+        if dest.parent() != Some(dir.as_path()) {
+            return Err("Некорректный путь сохранения".into());
+        }
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&dest)
+        {
+            Ok(mut f) => {
+                f.write_all(&raw).map_err(|e| e.to_string())?;
+                return Ok(dest.to_string_lossy().into_owned());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Err("Не удалось подобрать уникальное имя файла".into())
 }
 
 #[tauri::command]
@@ -467,7 +552,9 @@ async fn cmd_start_screen_share(
         streaming: true,
         priority: if s.audio_settings.priority_speaker { 1 } else { 0 },
     });
-    s.streamer = Some(streamer);
+    if let Some(old) = s.streamer.replace(streamer) {
+        old.stop();
+    }
     s.sync_viewer_count();
     Ok(meta)
 }
@@ -534,6 +621,7 @@ pub fn run() {
         video_caps: Mutex::new(detect_capabilities()),
         session: Arc::new(Mutex::new(None)),
         next_session_id: AtomicU64::new(0),
+        connect_gen: AtomicU64::new(0),
         default_audio: Mutex::new(AudioSettings::default()),
     };
 
@@ -548,6 +636,7 @@ pub fn run() {
             cmd_join_room,
             cmd_leave_room,
             cmd_send_chat,
+            cmd_save_attachment,
             cmd_update_audio,
             cmd_set_peer_volume,
             cmd_start_screen_share,

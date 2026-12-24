@@ -6,8 +6,8 @@ use thiserror::Error;
 /// ALPN protocol identifier for Cordex over Iroh QUIC.
 pub const CORDEX_ALPN: &[u8] = b"cordex/v1";
 
-/// Maximum control frame size (8 MiB) to protect against OOM DoS.
-pub const MAX_CONTROL_FRAME_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum control frame size (24 MiB) to allow inline photos, voice notes, and files.
+pub const MAX_CONTROL_FRAME_BYTES: usize = 24 * 1024 * 1024;
 
 /// Maximum chat text length in UTF-8 bytes.
 pub const MAX_CHAT_LEN: usize = 4096;
@@ -57,6 +57,23 @@ pub enum VideoCodec {
     Av1,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum AttachmentKind {
+    Image,
+    Voice,
+    File,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatAttachment {
+    pub kind: AttachmentKind,
+    pub name: String,
+    pub mime: String,
+    pub size: u64,
+    pub data_b64: String,
+    pub duration_ms: Option<u32>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub id: u64,
@@ -64,6 +81,7 @@ pub struct ChatMessage {
     pub sender_nick: String,
     pub text: String,
     pub reply_to: Option<u64>,
+    pub attachment: Option<ChatAttachment>,
     pub timestamp_ms: u64,
 }
 
@@ -89,10 +107,11 @@ pub enum ControlMsg {
     /// Peer joined / left notifications.
     PeerJoined(PeerInfo),
     PeerLeft { peer_id: String },
-    /// Chat messages.
+    /// Chat messages (text + optional image/voice/file attachment).
     ChatSend {
         text: String,
         reply_to: Option<u64>,
+        attachment: Option<ChatAttachment>,
     },
     ChatBroadcast(ChatMessage),
     /// Screen share lifecycle (Watch-on-Demand).
@@ -239,13 +258,14 @@ mod tests {
         let msg = ControlMsg::ChatSend {
             text: "привет cordex".into(),
             reply_to: Some(42),
+            attachment: None,
         };
         let encoded = encode_control(&msg).unwrap();
         let len = u32::from_le_bytes(encoded[0..4].try_into().unwrap()) as usize;
         assert_eq!(len, encoded.len() - 4);
         let decoded = decode_control(&encoded[4..]).unwrap();
         match decoded {
-            ControlMsg::ChatSend { text, reply_to } => {
+            ControlMsg::ChatSend { text, reply_to, .. } => {
                 assert_eq!(text, "привет cordex");
                 assert_eq!(reply_to, Some(42));
             }

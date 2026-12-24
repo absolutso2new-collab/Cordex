@@ -10,7 +10,7 @@ use bytes::Bytes;
 use iroh::{Endpoint, EndpointAddr};
 use rc_crypto::{ct_eq_32, RoomKey};
 use rc_protocol::{
-    decode_control, encode_control, ChatMessage, ControlMsg, PeerInfo, StreamMeta,
+    decode_control, encode_control, ChatAttachment, ChatMessage, ControlMsg, PeerInfo, StreamMeta,
     VideoFrameHeader, CORDEX_ALPN, MAX_CHAT_LEN, MAX_CONTROL_FRAME_BYTES, MAX_NICK_LEN,
 };
 use serde::{Deserialize, Serialize};
@@ -83,7 +83,11 @@ pub enum NetEvent {
 /// Commands sent from UI/audio/video to the active P2P session.
 #[derive(Debug)]
 pub enum NetCommand {
-    SendChat { text: String, reply_to: Option<u64> },
+    SendChat {
+        text: String,
+        reply_to: Option<u64>,
+        attachment: Option<ChatAttachment>,
+    },
     UpdateSelfState {
         muted: bool,
         deafened: bool,
@@ -116,9 +120,28 @@ fn sanitize_nick(nick: &str) -> String {
 
 const MAX_PEERS: usize = 32;
 const MAX_HELLO_BYTES: usize = 4096;
+const MAX_HISTORY_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
 const AAD_CONTROL: &[u8] = b"cordex:ctrl:v1";
 const AAD_VOICE: &[u8] = b"cordex:voice:v1";
 const AAD_VIDEO: &[u8] = b"cordex:video:v1";
+
+fn prune_history_attachments(messages: &mut Vec<ChatMessage>) {
+    while messages.len() > 200 {
+        messages.remove(0);
+    }
+    let mut total: usize = messages
+        .iter()
+        .filter_map(|m| m.attachment.as_ref().map(|a| a.data_b64.len()))
+        .sum();
+    for m in messages.iter_mut() {
+        if total <= MAX_HISTORY_ATTACHMENT_BYTES {
+            break;
+        }
+        if let Some(att) = m.attachment.take() {
+            total = total.saturating_sub(att.data_b64.len());
+        }
+    }
+}
 
 async fn write_frame<W: AsyncWriteExt + Unpin>(
     w: &mut W,
@@ -144,8 +167,11 @@ async fn read_frame_limited<R: AsyncReadExt + Unpin>(
     if len == 0 || len > max_len {
         return Err(anyhow!("Invalid encrypted frame size: {len}"));
     }
-    let mut sealed = vec![0u8; len];
-    r.read_exact(&mut sealed).await?;
+    let mut sealed = Vec::with_capacity(len.min(64 * 1024));
+    r.take(len as u64).read_to_end(&mut sealed).await?;
+    if sealed.len() != len {
+        return Err(anyhow!("Unexpected EOF in encrypted frame"));
+    }
     let plain = key.open_aad(AAD_CONTROL, &sealed).map_err(|e| anyhow!("{e}"))?;
     if plain.len() < 4 {
         return Err(anyhow!("Truncated control frame"));
@@ -183,6 +209,7 @@ struct ConnectedClient {
     conn_id: u64,
     conn: iroh::endpoint::Connection,
     ctrl_tx: mpsc::Sender<ControlMsg>,
+    video_tx: mpsc::Sender<Bytes>,
 }
 
 struct HostState {
@@ -274,8 +301,7 @@ pub async fn host_room(room_name: String, nickname: String) -> Result<RoomHandle
             let ev = accept_events.clone();
             let host_id = host_id_clone.clone();
             tokio::spawn(async move {
-                let _permit = permit;
-                if let Err(e) = handle_incoming_peer(incoming, st, ev, host_id).await {
+                if let Err(e) = handle_incoming_peer(incoming, st, ev, host_id, permit).await {
                     warn!("Peer session ended: {e:#}");
                 }
             });
@@ -297,9 +323,13 @@ pub async fn host_room(room_name: String, nickname: String) -> Result<RoomHandle
                     });
                     break;
                 }
-                NetCommand::SendChat { text, reply_to } => {
+                NetCommand::SendChat {
+                    text,
+                    reply_to,
+                    attachment,
+                } => {
                     let clean: String = text.trim().chars().take(MAX_CHAT_LEN).collect();
-                    if clean.is_empty() {
+                    if clean.is_empty() && attachment.is_none() {
                         continue;
                     }
                     let mut guard = cmd_state.write().await;
@@ -314,13 +344,12 @@ pub async fn host_room(room_name: String, nickname: String) -> Result<RoomHandle
                         sender_nick: nick,
                         text: clean,
                         reply_to,
+                        attachment,
                         timestamp_ms: now_ms(),
                     };
                     guard.next_msg_id += 1;
                     guard.messages.push(msg.clone());
-                    if guard.messages.len() > 200 {
-                        guard.messages.remove(0);
-                    }
+                    prune_history_attachments(&mut guard.messages);
                     for c in guard.clients.values() {
                         let _ = c.ctrl_tx.try_send(ControlMsg::ChatBroadcast(msg.clone()));
                     }
@@ -412,14 +441,7 @@ pub async fn host_room(room_name: String, nickname: String) -> Result<RoomHandle
                             let sealed_bytes = Bytes::from(sealed);
                             for vid in set {
                                 if let Some(client) = guard.clients.get(vid) {
-                                    let conn = client.conn.clone();
-                                    let sb = sealed_bytes.clone();
-                                    tokio::spawn(async move {
-                                        if let Ok(mut send) = conn.open_uni().await {
-                                            let _ = send.write_all(&sb).await;
-                                            let _ = send.finish();
-                                        }
-                                    });
+                                    let _ = client.video_tx.try_send(sealed_bytes.clone());
                                 }
                             }
                         }
@@ -445,6 +467,7 @@ async fn handle_incoming_peer(
     state: Arc<RwLock<HostState>>,
     event_tx: broadcast::Sender<NetEvent>,
     host_id: String,
+    handshake_permit: tokio::sync::OwnedSemaphorePermit,
 ) -> Result<()> {
     let conn = tokio::time::timeout(std::time::Duration::from_secs(5), incoming)
         .await
@@ -498,8 +521,9 @@ async fn handle_incoming_peer(
     };
 
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<ControlMsg>(256);
+    let (video_tx, mut video_rx) = mpsc::channel::<Bytes>(64);
 
-    let (my_conn_id, welcome) = {
+    let (my_conn_id, welcome, active_streams) = {
         let mut guard = state.write().await;
         if guard.clients.len() >= MAX_PEERS && !guard.clients.contains_key(&peer_id) {
             drop(guard);
@@ -518,6 +542,12 @@ async fn handle_incoming_peer(
         guard.next_conn_id += 1;
         if let Some(old) = guard.clients.remove(&peer_id) {
             old.conn.close(4u32.into(), b"replaced");
+            guard.streams.remove(&peer_id);
+            guard.watchers.remove(&peer_id);
+            for set in guard.watchers.values_mut() {
+                set.remove(&peer_id);
+            }
+            guard.watchers.retain(|_, s| !s.is_empty());
         }
         guard.peers.insert(peer_id.clone(), peer_info.clone());
         for c in guard.clients.values() {
@@ -529,18 +559,55 @@ async fn handle_incoming_peer(
                 conn_id: cid,
                 conn: conn.clone(),
                 ctrl_tx: ctrl_tx.clone(),
+                video_tx: video_tx.clone(),
             },
         );
+        let streams_snap: Vec<(String, StreamMeta)> = guard
+            .streams
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
         let w = ControlMsg::Welcome {
             room_name: guard.room_name.clone(),
             your_peer_id: peer_id.clone(),
             peers: guard.peers.values().cloned().collect(),
             recent_messages: guard.messages.clone(),
         };
-        (cid, w)
+        (cid, w, streams_snap)
     };
     write_frame(&mut send, &room_key, &welcome).await?;
+    // Release handshake permit immediately after auth completes
+    drop(handshake_permit);
+    for (sid, meta) in active_streams {
+        let _ = ctrl_tx.try_send(ControlMsg::StreamAnnounce {
+            peer_id: sid,
+            meta: Some(meta),
+        });
+    }
     let _ = event_tx.send(NetEvent::PeerJoined(peer_info));
+
+    // Dedicated ordered video writer stream to this client
+    let vw_conn = conn.clone();
+    let video_writer_task = tokio::spawn(async move {
+        let mut uni: Option<iroh::endpoint::SendStream> = None;
+        while let Some(frame) = video_rx.recv().await {
+            if uni.is_none() {
+                match vw_conn.open_uni().await {
+                    Ok(s) => uni = Some(s),
+                    Err(_) => break,
+                }
+            }
+            if let Some(s) = uni.as_mut() {
+                let len = frame.len() as u32;
+                if s.write_all(&len.to_le_bytes()).await.is_err()
+                    || s.write_all(&frame).await.is_err()
+                {
+                    let _ = s.reset(0u32.into());
+                    uni = None;
+                }
+            }
+        }
+    });
 
     // Writer task for control frames to this peer
     let write_key = room_key.clone();
@@ -575,88 +642,82 @@ async fn handle_incoming_peer(
         }
     });
 
+    // Ordered video stream reader from this peer (1 persistent uni-stream = strict frame order)
     let vid_conn = conn.clone();
     let vid_state = state.clone();
     let vid_events = event_tx.clone();
     let vid_peer = peer_id.clone();
     let vid_key = room_key.clone();
     let vid_host_id = host_id.clone();
-    let vid_sem = Arc::new(tokio::sync::Semaphore::new(4));
     let video_task = tokio::spawn(async move {
         while let Ok(mut uni) = vid_conn.accept_uni().await {
-            let Ok(permit) = vid_sem.clone().try_acquire_owned() else {
-                continue;
-            };
-            let st = vid_state.clone();
-            let ev = vid_events.clone();
-            let sender = vid_peer.clone();
-            let key = vid_key.clone();
-            let h_id = vid_host_id.clone();
-            tokio::spawn(async move {
-                let _permit = permit;
-                let has_watchers = {
-                    let guard = st.read().await;
-                    guard
-                        .watchers
-                        .get(&sender)
-                        .map(|w| !w.is_empty())
-                        .unwrap_or(false)
-                };
-                if !has_watchers {
-                    return;
+            let mut len_buf = [0u8; 4];
+            loop {
+                if uni.read_exact(&mut len_buf).await.is_err() {
+                    break;
                 }
-                if let Ok(Ok(raw)) = tokio::time::timeout(
-                    std::time::Duration::from_secs(2),
-                    uni.read_to_end(4 * 1024 * 1024),
-                )
-                .await
-                {
-                    if let Ok(plain) = key.open_aad(AAD_VIDEO, &raw) {
+                let len = u32::from_le_bytes(len_buf) as usize;
+                if len == 0 || len > 4 * 1024 * 1024 {
+                    break;
+                }
+                let mut raw = vec![0u8; len];
+                if uni.read_exact(&mut raw).await.is_err() {
+                    break;
+                }
+                let (host_watching, other_viewers): (bool, Vec<mpsc::Sender<Bytes>>) = {
+                    let guard = vid_state.read().await;
+                    if let Some(watchers) = guard.watchers.get(&vid_peer) {
+                        let hw = watchers.contains(&vid_host_id);
+                        let others = watchers
+                            .iter()
+                            .filter(|w| *w != &vid_host_id && *w != &vid_peer)
+                            .filter_map(|w| guard.clients.get(w).map(|c| c.video_tx.clone()))
+                            .collect();
+                        (hw, others)
+                    } else {
+                        (false, Vec::new())
+                    }
+                };
+                if !host_watching && other_viewers.is_empty() {
+                    continue;
+                }
+                let raw_bytes = Bytes::from(raw);
+                if !other_viewers.is_empty() {
+                    for tx in other_viewers {
+                        let _ = tx.try_send(raw_bytes.clone());
+                    }
+                }
+                if host_watching {
+                    if let Ok(plain) = vid_key.open_aad(AAD_VIDEO, &raw_bytes) {
                         if plain.len() >= 4 {
                             let hlen = u32::from_le_bytes(plain[0..4].try_into().unwrap()) as usize;
                             if hlen <= plain.len() - 4 {
                                 if let Ok(header) = decode_video_header(&plain[4..4 + hlen]) {
                                     let data = Bytes::copy_from_slice(&plain[4 + hlen..]);
-                                    let guard = st.read().await;
-                                    if let Some(watchers) = guard.watchers.get(&sender) {
-                                        if watchers.contains(&h_id) {
-                                            let _ = ev.send(NetEvent::VideoFrame {
-                                                sender_id: sender.clone(),
-                                                header,
-                                                data,
-                                            });
-                                        }
-                                        let raw_bytes = Bytes::from(raw);
-                                        for wid in watchers {
-                                            if wid != &h_id && wid != &sender {
-                                                if let Some(c) = guard.clients.get(wid) {
-                                                    let c_conn = c.conn.clone();
-                                                    let rb = raw_bytes.clone();
-                                                    tokio::spawn(async move {
-                                                        if let Ok(mut s) = c_conn.open_uni().await {
-                                                            let _ = s.write_all(&rb).await;
-                                                            let _ = s.finish();
-                                                        }
-                                                    });
-                                                }
-                                            }
-                                        }
-                                    }
+                                    let _ = vid_events.send(NetEvent::VideoFrame {
+                                        sender_id: vid_peer.clone(),
+                                        header,
+                                        data,
+                                    });
                                 }
                             }
                         }
                     }
                 }
-            });
+            }
         }
     });
 
     // Control reader loop
     while let Ok(msg) = read_frame(&mut recv, &room_key).await {
         match msg {
-            ControlMsg::ChatSend { text, reply_to } => {
+            ControlMsg::ChatSend {
+                text,
+                reply_to,
+                attachment,
+            } => {
                 let clean: String = text.trim().chars().take(MAX_CHAT_LEN).collect();
-                if clean.is_empty() {
+                if clean.is_empty() && attachment.is_none() {
                     continue;
                 }
                 let mut guard = state.write().await;
@@ -671,13 +732,12 @@ async fn handle_incoming_peer(
                     sender_nick: nick,
                     text: clean,
                     reply_to,
+                    attachment,
                     timestamp_ms: now_ms(),
                 };
                 guard.next_msg_id += 1;
                 guard.messages.push(chat.clone());
-                if guard.messages.len() > 200 {
-                    guard.messages.remove(0);
-                }
+                prune_history_attachments(&mut guard.messages);
                 for c in guard.clients.values() {
                     let _ = c.ctrl_tx.try_send(ControlMsg::ChatBroadcast(chat.clone()));
                 }
@@ -752,6 +812,7 @@ async fn handle_incoming_peer(
     }
 
     writer_task.abort();
+    video_writer_task.abort();
     datagram_task.abort();
     video_task.abort();
     conn.close(0u32.into(), b"closed");
@@ -773,6 +834,7 @@ async fn handle_incoming_peer(
                     affected_streamers.push((sid.clone(), set.len() as u32));
                 }
             }
+            guard.watchers.retain(|_, s| !s.is_empty());
             for (sid, count) in affected_streamers {
                 if sid == host_id {
                     let _ = event_tx.send(NetEvent::ViewerCountChanged { count });
@@ -841,6 +903,13 @@ pub async fn join_room(invite_code: String, nickname: String) -> Result<RoomHand
     let (event_tx, event_rx) = broadcast::channel(512);
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<NetCommand>();
 
+    let short_to_peer: Arc<RwLock<HashMap<u32, String>>> = Arc::new(RwLock::new(
+        peers
+            .iter()
+            .map(|p| (rc_protocol::short_peer_id(&p.peer_id), p.peer_id.clone()))
+            .collect(),
+    ));
+
     let _ = event_tx.send(NetEvent::Connected {
         room_name,
         my_peer_id: my_peer_id.clone(),
@@ -853,16 +922,25 @@ pub async fn join_room(invite_code: String, nickname: String) -> Result<RoomHand
     // Control reader
     let r_events = event_tx.clone();
     let r_key = room_key.clone();
-    tokio::spawn(async move {
+    let r_map = short_to_peer.clone();
+    let r_task = tokio::spawn(async move {
         while let Ok(msg) = read_frame(&mut recv, &r_key).await {
             match msg {
                 ControlMsg::PeerJoined(p) => {
+                    r_map
+                        .write()
+                        .await
+                        .insert(rc_protocol::short_peer_id(&p.peer_id), p.peer_id.clone());
                     let _ = r_events.send(NetEvent::PeerJoined(p));
                 }
                 ControlMsg::PeerUpdate(p) => {
                     let _ = r_events.send(NetEvent::PeerUpdated(p));
                 }
                 ControlMsg::PeerLeft { peer_id } => {
+                    r_map
+                        .write()
+                        .await
+                        .remove(&rc_protocol::short_peer_id(&peer_id));
                     let _ = r_events.send(NetEvent::PeerLeft { peer_id });
                 }
                 ControlMsg::ChatBroadcast(m) => {
@@ -897,43 +975,72 @@ pub async fn join_room(invite_code: String, nickname: String) -> Result<RoomHand
         }
     });
 
-    // Video uni-stream reader (bounded concurrency)
+    // Ordered video uni-stream reader on client
     let v_conn = conn.clone();
     let v_events = event_tx.clone();
     let v_key = room_key.clone();
-    let v_sem = Arc::new(tokio::sync::Semaphore::new(4));
+    let v_map = short_to_peer.clone();
     let v_task = tokio::spawn(async move {
         while let Ok(mut uni) = v_conn.accept_uni().await {
-            let Ok(permit) = v_sem.clone().try_acquire_owned() else {
-                continue;
-            };
-            let ev = v_events.clone();
-            let key = v_key.clone();
-            tokio::spawn(async move {
-                let _permit = permit;
-                if let Ok(Ok(raw)) = tokio::time::timeout(
-                    std::time::Duration::from_secs(2),
-                    uni.read_to_end(4 * 1024 * 1024),
-                )
-                .await
-                {
-                    if let Ok(plain) = key.open_aad(AAD_VIDEO, &raw) {
-                        if plain.len() >= 4 {
-                            let hlen = u32::from_le_bytes(plain[0..4].try_into().unwrap()) as usize;
-                            if hlen <= plain.len() - 4 {
-                                if let Ok(header) = decode_video_header(&plain[4..4 + hlen]) {
-                                    let data = Bytes::copy_from_slice(&plain[4 + hlen..]);
-                                    let _ = ev.send(NetEvent::VideoFrame {
-                                        sender_id: "remote".into(),
-                                        header,
-                                        data,
-                                    });
-                                }
+            let mut len_buf = [0u8; 4];
+            loop {
+                if uni.read_exact(&mut len_buf).await.is_err() {
+                    break;
+                }
+                let len = u32::from_le_bytes(len_buf) as usize;
+                if len == 0 || len > 4 * 1024 * 1024 {
+                    break;
+                }
+                let mut raw = vec![0u8; len];
+                if uni.read_exact(&mut raw).await.is_err() {
+                    break;
+                }
+                if let Ok(plain) = v_key.open_aad(AAD_VIDEO, &raw) {
+                    if plain.len() >= 4 {
+                        let hlen = u32::from_le_bytes(plain[0..4].try_into().unwrap()) as usize;
+                        if hlen <= plain.len() - 4 {
+                            if let Ok(header) = decode_video_header(&plain[4..4 + hlen]) {
+                                let sender_id = v_map
+                                    .read()
+                                    .await
+                                    .get(&header.streamer_short)
+                                    .cloned()
+                                    .unwrap_or_else(|| "remote".into());
+                                let data = Bytes::copy_from_slice(&plain[4 + hlen..]);
+                                let _ = v_events.send(NetEvent::VideoFrame {
+                                    sender_id,
+                                    header,
+                                    data,
+                                });
                             }
                         }
                     }
                 }
-            });
+            }
+        }
+    });
+
+    // Dedicated ordered video writer stream from client -> host
+    let (vid_tx, mut vid_rx) = mpsc::channel::<Bytes>(64);
+    let vw_conn = conn.clone();
+    let vw_task = tokio::spawn(async move {
+        let mut uni: Option<iroh::endpoint::SendStream> = None;
+        while let Some(frame) = vid_rx.recv().await {
+            if uni.is_none() {
+                match vw_conn.open_uni().await {
+                    Ok(s) => uni = Some(s),
+                    Err(_) => break,
+                }
+            }
+            if let Some(s) = uni.as_mut() {
+                let len = frame.len() as u32;
+                if s.write_all(&len.to_le_bytes()).await.is_err()
+                    || s.write_all(&frame).await.is_err()
+                {
+                    let _ = s.reset(0u32.into());
+                    uni = None;
+                }
+            }
         }
     });
 
@@ -948,9 +1055,21 @@ pub async fn join_room(invite_code: String, nickname: String) -> Result<RoomHand
                 NetCommand::Disconnect => {
                     break;
                 }
-                NetCommand::SendChat { text, reply_to } => {
-                    let _ = write_frame(&mut send, &w_key, &ControlMsg::ChatSend { text, reply_to })
-                        .await;
+                NetCommand::SendChat {
+                    text,
+                    reply_to,
+                    attachment,
+                } => {
+                    let _ = write_frame(
+                        &mut send,
+                        &w_key,
+                        &ControlMsg::ChatSend {
+                            text,
+                            reply_to,
+                            attachment,
+                        },
+                    )
+                    .await;
                 }
                 NetCommand::UpdateSelfState {
                     muted,
@@ -1002,20 +1121,16 @@ pub async fn join_room(invite_code: String, nickname: String) -> Result<RoomHand
                         frame_buf.extend_from_slice(&hdr_bytes);
                         frame_buf.extend_from_slice(&data);
                         if let Ok(sealed) = w_key.seal_aad(AAD_VIDEO, &frame_buf) {
-                            let c = w_conn.clone();
-                            tokio::spawn(async move {
-                                if let Ok(mut s) = c.open_uni().await {
-                                    let _ = s.write_all(&sealed).await;
-                                    let _ = s.finish();
-                                }
-                            });
+                            let _ = vid_tx.try_send(Bytes::from(sealed));
                         }
                     }
                 }
             }
         }
+        r_task.abort();
         dg_task.abort();
         v_task.abort();
+        vw_task.abort();
         w_conn.close(0u32.into(), b"bye");
         w_ep.close().await;
     });
@@ -1050,6 +1165,7 @@ mod tests {
             .send(NetCommand::SendChat {
                 text: "Привет по QUIC P2P!".into(),
                 reply_to: None,
+                attachment: None,
             })
             .unwrap();
 

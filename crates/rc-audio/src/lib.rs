@@ -183,25 +183,28 @@ impl MixerState {
             }
         };
         entry.volume = vol;
-        entry.last_packet_at = now;
         entry.is_priority = (hdr.flags & 1) != 0;
         if entry.is_priority {
             entry.last_priority_at = Some(now);
         }
 
-        // Sequence check: ignore duplicates/very old packets, conceal single-packet loss via PLC
+        // Sequence check: allow resync after >2s silence/hot-swap, ignore duplicates
         if let Some(prev) = entry.last_seq {
-            let delta = hdr.seq.wrapping_sub(prev);
-            if delta == 0 || delta > 1000 {
-                return;
-            }
-            if delta == 2 {
-                let mut plc = [0f32; OPUS_FRAME];
-                if let Ok(samples) = entry.decoder.decode_float(&[], &mut plc, false) {
-                    entry.pcm_queue.extend(&plc[..samples]);
+            let stale = now.duration_since(entry.last_packet_at) > Duration::from_secs(2);
+            if !stale {
+                let delta = hdr.seq.wrapping_sub(prev);
+                if delta == 0 || delta > 1000 {
+                    return;
+                }
+                if delta == 2 {
+                    let mut plc = [0f32; OPUS_FRAME];
+                    if let Ok(samples) = entry.decoder.decode_float(&[], &mut plc, false) {
+                        entry.pcm_queue.extend(&plc[..samples]);
+                    }
                 }
             }
         }
+        entry.last_packet_at = now;
         entry.last_seq = Some(hdr.seq);
 
         let mut decoded = [0f32; OPUS_FRAME];
@@ -282,6 +285,7 @@ pub struct VoiceEngine {
     mixer: Arc<Mutex<MixerState>>,
     speaking: Arc<AtomicBool>,
     mic_level_bits: Arc<AtomicU32>,
+    tx_seq: Arc<AtomicU32>,
     in_stream: Mutex<Option<cpal::Stream>>,
     out_stream: Mutex<Option<cpal::Stream>>,
 }
@@ -299,6 +303,7 @@ impl VoiceEngine {
         let mixer = Arc::new(Mutex::new(MixerState::new()));
         let speaking = Arc::new(AtomicBool::new(false));
         let mic_level_bits = Arc::new(AtomicU32::new(0));
+        let tx_seq = Arc::new(AtomicU32::new(1));
         let on_tx: Arc<dyn Fn(Bytes) + Send + Sync + 'static> = Arc::new(on_tx_packet);
 
         let engine = Self {
@@ -308,6 +313,7 @@ impl VoiceEngine {
             mixer,
             speaking,
             mic_level_bits,
+            tx_seq,
             in_stream: Mutex::new(None),
             out_stream: Mutex::new(None),
         };
@@ -386,6 +392,12 @@ impl VoiceEngine {
     }
 
     fn rebuild_input(&self) -> Result<()> {
+        // Drop previous WASAPI input stream BEFORE opening a new one to avoid DEVICE_IN_USE
+        let mut guard = self.in_stream.lock().map_err(|_| anyhow!("lock poisoned"))?;
+        guard.take();
+        self.speaking.store(false, Ordering::Relaxed);
+        self.mic_level_bits.store(0, Ordering::Relaxed);
+
         let host = cpal::default_host();
         let wanted = self.settings.lock().ok().and_then(|s| s.input_device.clone());
         let device = if let Some(ref name) = wanted {
@@ -406,6 +418,9 @@ impl VoiceEngine {
         let sample_format = cfg.sample_format();
         let in_rate = cfg.sample_rate();
         let in_channels = cfg.channels() as usize;
+        if in_rate == 0 || in_channels == 0 {
+            return Err(anyhow!("Invalid input audio config"));
+        }
 
         let mut denoiser = DenoiseState::new();
         let mut encoder = Encoder::builder(VOICE_SAMPLE_RATE, Channels::Mono, Application::Voip)
@@ -421,13 +436,13 @@ impl VoiceEngine {
         let speaking = self.speaking.clone();
         let mic_level_bits = self.mic_level_bits.clone();
         let on_tx = self.on_tx.clone();
+        let tx_seq = self.tx_seq.clone();
         let sender_short = short_peer_id(&self.my_peer_id);
 
         let mut resample_accum: Vec<f32> = Vec::with_capacity(2048);
         let mut rn_buf: Vec<f32> = Vec::with_capacity(RNNOISE_FRAME * 2);
         let mut opus_buf: Vec<f32> = Vec::with_capacity(OPUS_FRAME * 2);
         let mut opus_out = vec![0u8; 1024];
-        let mut seq: u32 = 0;
         let mut ts_samples: u32 = 0;
         let mut hang_frames: u32 = 0;
         let mut resample_pos: f64 = 0.0;
@@ -526,11 +541,10 @@ impl VoiceEngine {
                         let hdr = VoicePacketHeader {
                             kind: DatagramKind::VoiceOpus,
                             sender_short,
-                            seq,
+                            seq: tx_seq.fetch_add(1, Ordering::Relaxed),
                             timestamp_samples: ts_samples,
                             flags: if s.priority_speaker { 1 } else { 0 },
                         };
-                        seq = seq.wrapping_add(1);
                         let mut pkt = Vec::with_capacity(VoicePacketHeader::SIZE + len);
                         hdr.encode(&mut pkt);
                         pkt.extend_from_slice(&opus_out[..len]);
@@ -573,13 +587,13 @@ impl VoiceEngine {
         };
         stream.play()?;
         info!("Voice input started ({in_rate} Hz, {in_channels} ch, {sample_format:?})");
-        if let Ok(mut g) = self.in_stream.lock() {
-            *g = Some(stream);
-        }
+        *guard = Some(stream);
         Ok(())
     }
 
     fn rebuild_output(&self) -> Result<()> {
+        let mut guard = self.out_stream.lock().map_err(|_| anyhow!("lock poisoned"))?;
+        guard.take();
         let host = cpal::default_host();
         let wanted = self.settings.lock().ok().and_then(|s| s.output_device.clone());
         let device = if let Some(ref name) = wanted {
@@ -600,6 +614,9 @@ impl VoiceEngine {
         let sample_format = cfg.sample_format();
         let out_rate = cfg.sample_rate();
         let out_channels = cfg.channels() as usize;
+        if out_rate == 0 || out_channels == 0 {
+            return Err(anyhow!("Invalid output audio config"));
+        }
 
         let settings = self.settings.clone();
         let mixer = self.mixer.clone();
@@ -610,8 +627,11 @@ impl VoiceEngine {
 
         let mut render_mono = move |frames: usize, out_mono: &mut Vec<f32>| {
             out_mono.clear();
+            if frames == 0 {
+                return;
+            }
             let (deafened, gain) = settings
-                .lock()
+                .try_lock()
                 .map(|s| (s.deafened, s.output_gain))
                 .unwrap_or((false, 1.0));
 
@@ -619,19 +639,18 @@ impl VoiceEngine {
                 if scratch_48k.len() < frames {
                     scratch_48k.resize(frames, 0.0);
                 }
-                if let Ok(mut m) = mixer.lock() {
+                if let Ok(mut m) = mixer.try_lock() {
                     m.mix_frame(&mut scratch_48k[..frames], deafened, gain);
                 } else {
                     scratch_48k[..frames].fill(0.0);
                 }
                 out_mono.extend_from_slice(&scratch_48k[..frames]);
             } else {
-                // Phase-continuous linear interpolation
                 let needed = ((phase + frames as f64 * step).floor() as usize).max(1);
                 if scratch_48k.len() < needed {
                     scratch_48k.resize(needed, 0.0);
                 }
-                if let Ok(mut m) = mixer.lock() {
+                if let Ok(mut m) = mixer.try_lock() {
                     m.mix_frame(&mut scratch_48k[..needed], deafened, gain);
                 } else {
                     scratch_48k[..needed].fill(0.0);
@@ -692,9 +711,7 @@ impl VoiceEngine {
         };
         stream.play()?;
         info!("Voice output started ({out_rate} Hz, {out_channels} ch, {sample_format:?})");
-        if let Ok(mut g) = self.out_stream.lock() {
-            *g = Some(stream);
-        }
+        *guard = Some(stream);
         Ok(())
     }
 }

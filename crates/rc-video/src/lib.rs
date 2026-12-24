@@ -177,6 +177,7 @@ pub struct ScreenStreamer {
     stop_flag: Arc<AtomicBool>,
     viewer_count: Arc<AtomicU32>,
     wake: Arc<Notify>,
+    active_child: Arc<std::sync::Mutex<Option<tokio::process::Child>>>,
     meta: StreamMeta,
 }
 
@@ -193,12 +194,17 @@ impl ScreenStreamer {
 
     pub fn set_viewer_count(&self, count: u32) {
         self.viewer_count.store(count, Ordering::Relaxed);
-        self.wake.notify_waiters();
+        self.wake.notify_one();
     }
 
     pub fn stop(&self) {
         self.stop_flag.store(true, Ordering::SeqCst);
-        self.wake.notify_waiters();
+        self.wake.notify_one();
+        if let Ok(mut g) = self.active_child.lock() {
+            if let Some(mut c) = g.take() {
+                let _ = c.start_kill();
+            }
+        }
     }
 
     pub fn start<F>(
@@ -232,9 +238,12 @@ impl ScreenStreamer {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let viewer_count = Arc::new(AtomicU32::new(1));
         let wake = Arc::new(Notify::new());
+        let active_child: Arc<std::sync::Mutex<Option<tokio::process::Child>>> =
+            Arc::new(std::sync::Mutex::new(None));
         let stop_clone = stop_flag.clone();
         let viewers_clone = viewer_count.clone();
         let wake_clone = wake.clone();
+        let child_slot = active_child.clone();
         let streamer_short = short_peer_id(&my_peer_id);
 
         let rt = tokio::runtime::Handle::try_current()
@@ -245,6 +254,7 @@ impl ScreenStreamer {
             let start_ts = Instant::now();
             let mut fast_failures: u32 = 0;
             let mut use_ddagrab = caps.has_ddagrab;
+            let mut active_vendor = caps.vendor;
 
             while !stop_clone.load(Ordering::SeqCst) {
                 if viewers_clone.load(Ordering::Relaxed) == 0 {
@@ -310,11 +320,11 @@ impl ScreenStreamer {
                     ]);
                 }
 
-                let gop = (fps * 2).to_string();
+                let gop = fps.to_string();
                 let br = format!("{bitrate}k");
                 let buf = format!("{}k", bitrate / 2);
 
-                match caps.vendor {
+                match active_vendor {
                     GpuVendor::Nvidia => {
                         args.extend([
                             "-c:v".into(),
@@ -396,6 +406,8 @@ impl ScreenStreamer {
                             "ultrafast".into(),
                             "-tune".into(),
                             "zerolatency".into(),
+                            "-slices".into(),
+                            "1".into(),
                             "-b:v".into(),
                             br.clone(),
                             "-maxrate".into(),
@@ -420,8 +432,22 @@ impl ScreenStreamer {
                 info!("Screen capture started via {}", caps.encoder_h264);
 
                 let Some(mut stdout) = child.stdout.take() else {
+                    let _ = child.kill().await;
                     break;
                 };
+                if let Ok(mut g) = child_slot.lock() {
+                    if let Some(mut old) = g.replace(child) {
+                        let _ = old.start_kill();
+                    }
+                }
+                if stop_clone.load(Ordering::SeqCst) {
+                    if let Ok(mut g) = child_slot.lock() {
+                        if let Some(mut c) = g.take() {
+                            let _ = c.start_kill();
+                        }
+                    }
+                    break;
+                }
 
                 let mut read_buf = vec![0u8; 64 * 1024];
                 let mut acc = Vec::with_capacity(256 * 1024);
@@ -460,22 +486,21 @@ impl ScreenStreamer {
                                 last_pps = Some(nal);
                                 continue;
                             }
-                            // Skip non-VCL AUD (9), SEI (6), filler (12) so WebCodecs never chokes
-                            6 | 9 | 12 => continue,
-                            _ => {}
+                            // Only pass VCL slices (1 = non-IDR, 5 = IDR) to WebCodecs
+                            1 | 5 => {}
+                            _ => continue,
                         }
 
                         let is_idr = nal_type == 5;
+                        if is_idr && (last_sps.is_none() || last_pps.is_none()) {
+                            continue;
+                        }
                         let payload = if is_idr {
-                            let sps_len = last_sps.as_ref().map(|v| v.len()).unwrap_or(0);
-                            let pps_len = last_pps.as_ref().map(|v| v.len()).unwrap_or(0);
-                            let mut full = Vec::with_capacity(sps_len + pps_len + nal.len());
-                            if let Some(ref sps) = last_sps {
-                                full.extend_from_slice(sps);
-                            }
-                            if let Some(ref pps) = last_pps {
-                                full.extend_from_slice(pps);
-                            }
+                            let sps = last_sps.as_ref().unwrap();
+                            let pps = last_pps.as_ref().unwrap();
+                            let mut full = Vec::with_capacity(sps.len() + pps.len() + nal.len());
+                            full.extend_from_slice(sps);
+                            full.extend_from_slice(pps);
                             full.extend_from_slice(&nal);
                             Bytes::from(full)
                         } else {
@@ -495,9 +520,13 @@ impl ScreenStreamer {
                     }
                 }
 
-                let _ = child.kill().await;
+                if let Ok(mut g) = child_slot.lock() {
+                    if let Some(mut c) = g.take() {
+                        let _ = c.start_kill();
+                    }
+                }
 
-                // Protect against tight respawn spin-loop if ddagrab/encoder fails immediately
+                // Protect against tight respawn spin-loop with ddagrab -> gdigrab -> libx264 fallback
                 if !stop_clone.load(Ordering::SeqCst)
                     && viewers_clone.load(Ordering::Relaxed) > 0
                 {
@@ -506,6 +535,11 @@ impl ScreenStreamer {
                         if use_ddagrab && fast_failures == 1 {
                             warn!("ddagrab exited immediately, falling back to gdigrab");
                             use_ddagrab = false;
+                            continue;
+                        }
+                        if active_vendor != GpuVendor::Cpu && fast_failures == 2 {
+                            warn!("HW encoder failed, falling back to CPU libx264");
+                            active_vendor = GpuVendor::Cpu;
                             continue;
                         }
                         if fast_failures >= 5 {
@@ -526,6 +560,7 @@ impl ScreenStreamer {
             stop_flag,
             viewer_count,
             wake,
+            active_child,
             meta,
         })
     }

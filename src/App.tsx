@@ -4,27 +4,52 @@ import { listen } from "@tauri-apps/api/event";
 import {
   Check,
   Copy,
+  Download,
+  FileText,
+  Hash,
   HeadphoneOff,
   Headphones,
-  LogOut,
   Mic,
   MicOff,
   Monitor,
   MonitorOff,
+  Paperclip,
+  PhoneOff,
+  Plus,
+  Reply,
   Send,
   Settings,
+  Square,
+  Users,
+  Volume2,
   X,
 } from "lucide-react";
 import {
   DEFAULT_AUDIO_SETTINGS,
   type AudioSettings,
+  type ChatAttachment,
   type ChatMessage,
   type PeerInfo,
+  type RecentRoom,
   type RoomSnapshot,
   type StreamMeta,
   type SystemInfo,
 } from "./types";
 import { VideoPlayer } from "./components/VideoPlayer";
+import { VoiceNotePlayer } from "./components/VoiceNotePlayer";
+
+const MAX_UPLOAD_BYTES = 16 * 1024 * 1024; // 16 MB inline E2EE attachment limit
+const ALLOWED_IMAGE_MIMES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/gif",
+  "image/avif",
+]);
+
+function isSafeImage(att: ChatAttachment | null | undefined): att is ChatAttachment {
+  return Boolean(att && att.kind === "Image" && ALLOWED_IMAGE_MIMES.has(att.mime));
+}
 
 function initials(name: string): string {
   const clean = name.trim();
@@ -34,29 +59,84 @@ function initials(name: string): string {
   return clean.slice(0, 2).toUpperCase();
 }
 
+function avatarColorClass(seed: string): string {
+  let h = 0;
+  for (let i = 0; i < seed.length; i++) {
+    h = (h * 31 + seed.charCodeAt(i)) | 0;
+  }
+  return `av-${Math.abs(h) % 6}`;
+}
+
 function formatTime(ms: number): string {
   const d = new Date(ms);
   return d.toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
+}
+
+function formatBytes(n: number): string {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function fileToBase64(file: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const res = typeof reader.result === "string" ? reader.result : "";
+      const idx = res.indexOf(",");
+      resolve(idx >= 0 ? res.slice(idx + 1) : res);
+    };
+    reader.onerror = () => reject(new Error("Не удалось прочитать файл"));
+    reader.readAsDataURL(file);
+  });
 }
 
 export default function App() {
   const [sysInfo, setSysInfo] = useState<SystemInfo | null>(null);
   const [audio, setAudio] = useState<AudioSettings>(DEFAULT_AUDIO_SETTINGS);
   const audioRef = useRef<AudioSettings>(DEFAULT_AUDIO_SETTINGS);
+
   const [mode, setMode] = useState<"create" | "join">("create");
   const [nickname, setNickname] = useState(() => localStorage.getItem("cordex_nick") || "w3ritt");
   const [roomName, setRoomName] = useState("Squad");
   const [joinCode, setJoinCode] = useState("");
+  const [recentRooms, setRecentRooms] = useState<RecentRoom[]>(() => {
+    try {
+      const raw = localStorage.getItem("cordex_recent");
+      return raw ? (JSON.parse(raw) as RecentRoom[]) : [];
+    } catch {
+      return [];
+    }
+  });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [toast, setToast] = useState<string | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
 
   const [room, setRoom] = useState<RoomSnapshot | null>(null);
   const roomRef = useRef<RoomSnapshot | null>(null);
   const [peers, setPeers] = useState<PeerInfo[]>([]);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [chatInput, setChatInput] = useState("");
+  const [replyTo, setReplyTo] = useState<ChatMessage | null>(null);
+  const replyToRef = useRef<ChatMessage | null>(null);
+  const [pendingAttachment, setPendingAttachment] = useState<ChatAttachment | null>(null);
+  const attachReqIdRef = useRef(0);
+  const [dragOver, setDragOver] = useState(false);
+  const dragCounterRef = useRef(0);
+  const [lightboxSrc, setLightboxSrc] = useState<string | null>(null);
+
+  const [recording, setRecording] = useState(false);
+  const [recSec, setRecSec] = useState(0);
+  const startingRecRef = useRef(false);
+  const recorderRef = useRef<MediaRecorder | null>(null);
+  const recChunksRef = useRef<Blob[]>([]);
+  const recStartRef = useRef<number>(0);
+  const recIntervalRef = useRef<number | null>(null);
+
   const [copied, setCopied] = useState(false);
   const copiedTimerRef = useRef<number | null>(null);
+  const [showMembers, setShowMembers] = useState(true);
 
   const [streams, setStreams] = useState<Record<string, StreamMeta>>({});
   const [watchingId, setWatchingId] = useState<string | null>(null);
@@ -65,7 +145,7 @@ export default function App() {
   const [shareModal, setShareModal] = useState(false);
   const [shareRes, setShareRes] = useState<"1080p" | "1440p" | "4k">("1080p");
   const [shareFps, setShareFps] = useState<30 | 60>(60);
-  const [shareBitrate, setShareBitrate] = useState(10000);
+  const [shareBitrate, setShareBitrate] = useState(12000);
 
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [selectedPeer, setSelectedPeer] = useState<string | null>(null);
@@ -73,12 +153,56 @@ export default function App() {
   const [micLevel, setMicLevel] = useState(0);
 
   const chatEndRef = useRef<HTMLDivElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const showToast = (msg: string) => {
+    setToast(msg);
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 2400);
+  };
+
+  const setReplySynced = (msg: ChatMessage | null) => {
+    replyToRef.current = msg;
+    setReplyTo(msg);
+  };
+
+  const stopRecordingStream = () => {
+    startingRecRef.current = false;
+    if (recIntervalRef.current) {
+      window.clearInterval(recIntervalRef.current);
+      recIntervalRef.current = null;
+    }
+    const mr = recorderRef.current;
+    if (mr) {
+      mr.onstop = null;
+      mr.ondataavailable = null;
+      if (mr.state !== "inactive") {
+        try {
+          mr.stop();
+        } catch {
+          // ignore
+        }
+      }
+      mr.stream.getTracks().forEach((t) => t.stop());
+      recorderRef.current = null;
+    }
+    recChunksRef.current = [];
+    setRecording(false);
+    setRecSec(0);
+  };
 
   const resetRoomState = () => {
+    stopRecordingStream();
+    attachReqIdRef.current++;
+    dragCounterRef.current = 0;
     roomRef.current = null;
     setRoom(null);
     setPeers([]);
     setMessages([]);
+    setReplySynced(null);
+    setPendingAttachment(null);
+    setLightboxSrc(null);
+    setDragOver(false);
     setStreams({});
     setWatchingId(null);
     setIsStreaming(false);
@@ -89,12 +213,26 @@ export default function App() {
     setMicLevel(0);
   };
 
+  const saveRecentRoom = (name: string, code: string) => {
+    setRecentRooms((prev) => {
+      const next = [{ name, code }, ...prev.filter((r) => r.code !== code)].slice(0, 6);
+      try {
+        localStorage.setItem("cordex_recent", JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  };
+
   useEffect(() => {
     invoke<SystemInfo>("get_system_info")
       .then(setSysInfo)
       .catch(() => {});
     return () => {
       if (copiedTimerRef.current) window.clearTimeout(copiedTimerRef.current);
+      if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+      stopRecordingStream();
     };
   }, []);
 
@@ -164,22 +302,47 @@ export default function App() {
     };
   }, []);
 
+  const lastMessageId = messages.length > 0 ? messages[messages.length - 1].id : 0;
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages.length]);
+  }, [lastMessageId]);
 
-  // Close open modals on Escape
+  // Global Ctrl+V paste for screenshots/files when inside a room
   useEffect(() => {
-    if (!shareModal && !settingsOpen) return;
+    if (!room) return;
+    const onGlobalPaste = (e: ClipboardEvent) => {
+      if (shareModal || settingsOpen || lightboxSrc) return;
+      const target = e.target as HTMLElement | null;
+      if (target && target.classList.contains("composer-input")) return;
+      const items = e.clipboardData?.items;
+      if (!items) return;
+      for (let i = 0; i < items.length; i++) {
+        if (items[i].kind === "file") {
+          const f = items[i].getAsFile();
+          if (f) {
+            e.preventDefault();
+            attachFileBlob(f);
+            return;
+          }
+        }
+      }
+    };
+    window.addEventListener("paste", onGlobalPaste);
+    return () => window.removeEventListener("paste", onGlobalPaste);
+  }, [room, shareModal, settingsOpen, lightboxSrc]);
+
+  useEffect(() => {
+    if (!shareModal && !settingsOpen && !lightboxSrc) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         setShareModal(false);
         setSettingsOpen(false);
+        setLightboxSrc(null);
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [shareModal, settingsOpen]);
+  }, [shareModal, settingsOpen, lightboxSrc]);
 
   const applyAudio = async (patch: Partial<AudioSettings>) => {
     const next = { ...audioRef.current, ...patch };
@@ -192,7 +355,6 @@ export default function App() {
     }
   };
 
-  // Global Push-to-Talk via Backquote or Mouse4 when PTT mode enabled
   useEffect(() => {
     if (!audio.ptt_mode || !room) return;
     const setPtt = (active: boolean) => {
@@ -236,26 +398,50 @@ export default function App() {
     };
   }, [audio.ptt_mode, room]);
 
-  const handleEnterRoom = async () => {
-    if (busy || (mode === "join" && !joinCode.trim())) return;
+  const joinByCodeDirect = async (code: string) => {
+    if (busy || !code.trim()) return;
     setError(null);
     setBusy(true);
-    localStorage.setItem("cordex_nick", nickname.trim() || "Guest");
+    const nick = nickname.trim() || "Guest";
+    localStorage.setItem("cordex_nick", nick);
     try {
-      const snap =
-        mode === "create"
-          ? await invoke<RoomSnapshot>("cmd_host_room", {
-              roomName: roomName.trim() || "Squad",
-              nickname: nickname.trim() || "Guest",
-            })
-          : await invoke<RoomSnapshot>("cmd_join_room", {
-              inviteCode: joinCode.trim(),
-              nickname: nickname.trim() || "Guest",
-            });
+      const snap = await invoke<RoomSnapshot>("cmd_join_room", {
+        inviteCode: code.trim(),
+        nickname: nick,
+      });
+      resetRoomState();
       roomRef.current = snap;
       setRoom(snap);
       setPeers(snap.peers);
       setMessages(snap.messages);
+      saveRecentRoom(snap.room_name, snap.invite_code);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleEnterRoom = async () => {
+    if (busy || (mode === "join" && !joinCode.trim())) return;
+    if (mode === "join") {
+      await joinByCodeDirect(joinCode);
+      return;
+    }
+    setError(null);
+    setBusy(true);
+    const nick = nickname.trim() || "Guest";
+    localStorage.setItem("cordex_nick", nick);
+    try {
+      const snap = await invoke<RoomSnapshot>("cmd_host_room", {
+        roomName: roomName.trim() || "Squad",
+        nickname: nick,
+      });
+      roomRef.current = snap;
+      setRoom(snap);
+      setPeers(snap.peers);
+      setMessages(snap.messages);
+      saveRecentRoom(snap.room_name, snap.invite_code);
     } catch (e) {
       setError(String(e));
     } finally {
@@ -269,14 +455,161 @@ export default function App() {
     setError(null);
   };
 
+  const attachFileBlob = async (file: File) => {
+    if (file.size > MAX_UPLOAD_BYTES) {
+      setError(`Файл слишком большой (лимит ${formatBytes(MAX_UPLOAD_BYTES)})`);
+      return;
+    }
+    const reqId = ++attachReqIdRef.current;
+    try {
+      const b64 = await fileToBase64(file);
+      if (reqId !== attachReqIdRef.current || !roomRef.current) return;
+      const isImg = ALLOWED_IMAGE_MIMES.has(file.type);
+      setPendingAttachment({
+        kind: isImg ? "Image" : "File",
+        name: file.name || (isImg ? "screenshot.png" : "file.bin"),
+        mime: file.type || "application/octet-stream",
+        size: file.size,
+        data_b64: b64,
+        duration_ms: null,
+      });
+      setError(null);
+    } catch (e) {
+      if (reqId === attachReqIdRef.current) setError(String(e));
+    }
+  };
+
+  const handlePaste = async (e: React.ClipboardEvent) => {
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      if (it.kind === "file") {
+        const f = it.getAsFile();
+        if (f) {
+          e.preventDefault();
+          await attachFileBlob(f);
+          return;
+        }
+      }
+    }
+  };
+
+  const handleDrop = async (e: React.DragEvent) => {
+    e.preventDefault();
+    dragCounterRef.current = 0;
+    setDragOver(false);
+    const f = e.dataTransfer?.files?.[0];
+    if (f) {
+      await attachFileBlob(f);
+    }
+  };
+
+  const toggleVoiceNoteRecord = async () => {
+    if (recording) {
+      const mr = recorderRef.current;
+      if (mr && mr.state !== "inactive") {
+        mr.stop();
+      }
+      return;
+    }
+    if (startingRecRef.current || !roomRef.current) return;
+    startingRecRef.current = true;
+    let stream: MediaStream | null = null;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (!startingRecRef.current || !roomRef.current) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+      const mime = MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
+        ? "audio/webm;codecs=opus"
+        : MediaRecorder.isTypeSupported("audio/webm")
+        ? "audio/webm"
+        : "";
+      const mr = mime
+        ? new MediaRecorder(stream, { mimeType: mime })
+        : new MediaRecorder(stream);
+      const actualMime = mr.mimeType || mime || "audio/webm";
+      recChunksRef.current = [];
+      recStartRef.current = Date.now();
+      mr.ondataavailable = (ev) => {
+        if (ev.data.size > 0) recChunksRef.current.push(ev.data);
+      };
+      mr.onstop = async () => {
+        const durationMs = Math.max(300, Date.now() - recStartRef.current);
+        const blob = new Blob(recChunksRef.current, { type: actualMime });
+        recChunksRef.current = [];
+        stopRecordingStream();
+        if (blob.size < 200 || !roomRef.current) return;
+        if (blob.size > MAX_UPLOAD_BYTES) {
+          setError("Голосовое сообщение слишком длинное");
+          return;
+        }
+        try {
+          const b64 = await fileToBase64(blob);
+          await invoke("cmd_send_chat", {
+            text: "",
+            replyTo: replyToRef.current?.id ?? null,
+            attachment: {
+              kind: "Voice",
+              name: "voice.webm",
+              mime: actualMime,
+              size: blob.size,
+              data_b64: b64,
+              duration_ms: durationMs,
+            },
+          });
+          setReplySynced(null);
+        } catch (err) {
+          setError(String(err));
+        }
+      };
+      recorderRef.current = mr;
+      mr.start(150);
+      setRecording(true);
+      setRecSec(0);
+      recIntervalRef.current = window.setInterval(() => {
+        setRecSec(Math.floor((Date.now() - recStartRef.current) / 1000));
+      }, 250);
+    } catch {
+      if (stream) stream.getTracks().forEach((t) => t.stop());
+      startingRecRef.current = false;
+      setError("Нет доступа к микрофону для записи голосового");
+    }
+  };
+
   const handleSendChat = async () => {
     const text = chatInput.trim();
-    if (!text) return;
+    const att = pendingAttachment;
+    if (!text && !att) return;
     setChatInput("");
+    setPendingAttachment(null);
+    const prevReply = replyToRef.current;
+    const replyId = prevReply?.id ?? null;
+    setReplySynced(null);
     try {
-      await invoke("cmd_send_chat", { text, replyTo: null });
+      await invoke("cmd_send_chat", {
+        text,
+        replyTo: replyId,
+        attachment: att,
+      });
     } catch (e) {
-      setChatInput(text);
+      setChatInput((cur) => cur || text);
+      setPendingAttachment((cur) => cur ?? att);
+      setReplySynced(prevReply);
+      setError(String(e));
+    }
+  };
+
+  const saveAttachment = async (att: ChatAttachment) => {
+    try {
+      const saved = await invoke<string>("cmd_save_attachment", {
+        name: att.name,
+        dataB64: att.data_b64,
+      });
+      showToast(`Сохранено: ${saved}`);
+    } catch (e) {
       setError(String(e));
     }
   };
@@ -290,6 +623,13 @@ export default function App() {
         if (copiedTimerRef.current) window.clearTimeout(copiedTimerRef.current);
         copiedTimerRef.current = window.setTimeout(() => setCopied(false), 1800);
       })
+      .catch(() => {});
+  };
+
+  const copyText = (txt: string) => {
+    navigator.clipboard
+      .writeText(txt)
+      .then(() => showToast("Скопировано в буфер обмена"))
       .catch(() => {});
   };
 
@@ -328,13 +668,14 @@ export default function App() {
   const stopShare = async () => {
     await invoke("cmd_stop_screen_share").catch(() => {});
     setIsStreaming(false);
-    if (room) {
+    const myId = roomRef.current?.my_peer_id;
+    if (myId) {
       setStreams((prev) => {
         const copy = { ...prev };
-        delete copy[room.my_peer_id];
+        delete copy[myId];
         return copy;
       });
-      if (watchingId === room.my_peer_id) setWatchingId(null);
+      setWatchingId((cur) => (cur === myId ? null : cur));
     }
   };
 
@@ -354,149 +695,608 @@ export default function App() {
   const otherLiveStreams = Object.entries(streams).filter(([id]) => id !== watchingId);
 
   return (
-    <div className="app-shell">
-      <header className="topbar">
-        <div className="brand">
-          <span className="brand-mark">
-            <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+    <div className="app-root">
+      <div className="app-body">
+        {/* 1. Leftmost Server / Room Rail */}
+        <nav className="server-rail" aria-label="Комнаты">
+          <button
+            className={`rail-btn ${!room ? "active" : ""}`}
+            onClick={() => room && handleLeave()}
+            title="Cordex — Главная"
+          >
+            <svg width="20" height="20" viewBox="0 0 16 16" fill="none" aria-hidden="true">
               <path
                 d="M11.5 3.5A5.5 5.5 0 1 0 11.5 12.5"
                 stroke="#ECEEF2"
                 strokeWidth="2.2"
                 strokeLinecap="round"
               />
-              <circle cx="11.5" cy="8" r="1.8" fill="#3B82F6" />
+              <circle cx="11.5" cy="8" r="1.8" fill="#A9B8FF" />
             </svg>
-          </span>
-          <span>Cordex</span>
-        </div>
-
-        {room && (
-          <div className="topbar-center">
-            <span className="room-title">{room.room_name}</span>
-            <button className="btn" onClick={copyInvite} title="Копировать код приглашения">
-              {copied ? <Check size={13} /> : <Copy size={13} />}
-              <span>{copied ? "Скопировано" : "Код комнаты"}</span>
-            </button>
-          </div>
-        )}
-
-        <div className="topbar-actions">
-          <button
-            className="icon-btn"
-            onClick={() => setSettingsOpen(true)}
-            title="Настройки голоса"
-          >
-            <Settings size={15} />
           </button>
-        </div>
-      </header>
 
-      {!room ? (
-        <main className="lobby-wrap">
-          <div className="lobby-card">
-            <div className="tabs">
+          <div className="rail-sep" />
+
+          {room && (
+            <button className="rail-btn active" title={room.room_name}>
+              {initials(room.room_name)}
+            </button>
+          )}
+
+          {recentRooms
+            .filter((r) => !room || r.code !== room.invite_code)
+            .map((r) => (
               <button
-                className={`tab-btn ${mode === "create" ? "active" : ""}`}
-                onClick={() => {
-                  setMode("create");
-                  setError(null);
-                }}
+                key={r.code}
+                className="rail-btn"
+                title={`Подключиться: ${r.name}`}
+                onClick={() => joinByCodeDirect(r.code)}
               >
-                Создать комнату
+                {initials(r.name)}
               </button>
-              <button
-                className={`tab-btn ${mode === "join" ? "active" : ""}`}
-                onClick={() => {
-                  setMode("join");
-                  setError(null);
-                }}
-              >
-                Войти по коду
-              </button>
-            </div>
+            ))}
 
-            <div className="field">
-              <label>Никнейм</label>
-              <input
-                className="input"
-                value={nickname}
-                maxLength={32}
-                onChange={(e) => setNickname(e.target.value)}
-                placeholder="Ваш ник"
-              />
-            </div>
+          <button
+            className="rail-btn"
+            title="Создать или войти в комнату"
+            onClick={() => {
+              if (room) handleLeave();
+            }}
+          >
+            <Plus size={18} />
+          </button>
 
-            {mode === "create" ? (
+          <div className="rail-spacer" />
+
+          <button
+            className="rail-btn"
+            title="Настройки голоса"
+            onClick={() => setSettingsOpen(true)}
+          >
+            <Settings size={18} />
+          </button>
+        </nav>
+
+        {!room ? (
+          <main className="lobby-wrap">
+            <div className="lobby-card">
+              <div className="lobby-head">
+                <svg width="24" height="24" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <path
+                    d="M11.5 3.5A5.5 5.5 0 1 0 11.5 12.5"
+                    stroke="#ECEEF2"
+                    strokeWidth="2.2"
+                    strokeLinecap="round"
+                  />
+                  <circle cx="11.5" cy="8" r="1.8" fill="#4F67E8" />
+                </svg>
+                <span className="lobby-title">Cordex</span>
+              </div>
+
+              <div className="tabs">
+                <button
+                  className={`tab-btn ${mode === "create" ? "active" : ""}`}
+                  onClick={() => {
+                    setMode("create");
+                    setError(null);
+                  }}
+                >
+                  Создать комнату
+                </button>
+                <button
+                  className={`tab-btn ${mode === "join" ? "active" : ""}`}
+                  onClick={() => {
+                    setMode("join");
+                    setError(null);
+                  }}
+                >
+                  Войти по коду
+                </button>
+              </div>
+
               <div className="field">
-                <label>Название комнаты</label>
+                <label>Никнейм</label>
                 <input
                   className="input"
-                  value={roomName}
-                  maxLength={40}
-                  onChange={(e) => setRoomName(e.target.value)}
-                  onKeyDown={(e) =>
-                    e.key === "Enter" && !e.nativeEvent.isComposing && handleEnterRoom()
-                  }
-                  placeholder="Squad"
+                  value={nickname}
+                  maxLength={32}
+                  onChange={(e) => setNickname(e.target.value)}
+                  placeholder="Ваш ник"
                 />
               </div>
-            ) : (
-              <div className="field">
-                <label>Код приглашения</label>
-                <input
-                  className="input mono"
-                  value={joinCode}
-                  onChange={(e) => setJoinCode(e.target.value)}
-                  onKeyDown={(e) =>
-                    e.key === "Enter" && !e.nativeEvent.isComposing && handleEnterRoom()
-                  }
-                  placeholder="CDX-..."
-                />
+
+              {mode === "create" ? (
+                <div className="field">
+                  <label>Название комнаты</label>
+                  <input
+                    className="input"
+                    value={roomName}
+                    maxLength={40}
+                    onChange={(e) => setRoomName(e.target.value)}
+                    onKeyDown={(e) =>
+                      e.key === "Enter" && !e.nativeEvent.isComposing && handleEnterRoom()
+                    }
+                    placeholder="Squad"
+                  />
+                </div>
+              ) : (
+                <div className="field">
+                  <label>Код приглашения</label>
+                  <input
+                    className="input mono"
+                    value={joinCode}
+                    onChange={(e) => setJoinCode(e.target.value)}
+                    onKeyDown={(e) =>
+                      e.key === "Enter" && !e.nativeEvent.isComposing && handleEnterRoom()
+                    }
+                    placeholder="CDX-..."
+                  />
+                </div>
+              )}
+
+              {error && <div className="error-box">{error}</div>}
+
+              <button
+                className="btn btn-primary"
+                disabled={busy || (mode === "join" && !joinCode.trim())}
+                onClick={handleEnterRoom}
+              >
+                {busy
+                  ? "Подключение..."
+                  : mode === "create"
+                  ? "Создать P2P комнату"
+                  : "Подключиться"}
+              </button>
+            </div>
+          </main>
+        ) : (
+          <>
+            {/* 2. Channel & Voice Sidebar */}
+            <aside className="channel-sidebar">
+              <div className="room-header">
+                <span className="room-header-name">{room.room_name}</span>
+                <button className="btn" onClick={copyInvite} title="Копировать код приглашения">
+                  {copied ? <Check size={13} /> : <Copy size={13} />}
+                  <span>{copied ? "Скопировано" : "Код"}</span>
+                </button>
               </div>
-            )}
 
-            {error && <div className="error-box">{error}</div>}
+              <div className="channel-list">
+                <div className="channel-group">
+                  <div className="channel-group-title">Текстовые каналы</div>
+                  <button className="channel-item active">
+                    <Hash size={15} />
+                    <span>общий</span>
+                  </button>
+                </div>
 
-            <button
-              className="btn btn-primary"
-              disabled={busy || (mode === "join" && !joinCode.trim())}
-              onClick={handleEnterRoom}
-            >
-              {busy
-                ? "Подключение..."
-                : mode === "create"
-                ? "Создать P2P комнату"
-                : "Подключиться"}
-            </button>
-          </div>
-        </main>
-      ) : (
-        <main className="workspace">
-          <aside className="sidebar">
-            <div className="sidebar-section">
-              <div className="section-label">Участники ({peers.length})</div>
-              {peers.map((p) => {
-                const vol = peerVolumes[p.peer_id] ?? 100;
-                const hasStream = Boolean(streams[p.peer_id]);
-                const isSelf = p.peer_id === room.my_peer_id;
-                return (
-                  <div className="peer-row" key={p.peer_id}>
-                    <div
-                      className={`peer-main ${isSelf ? "is-self" : ""}`}
-                      onClick={() =>
-                        !isSelf &&
-                        setSelectedPeer((cur) => (cur === p.peer_id ? null : p.peer_id))
-                      }
+                <div className="channel-group">
+                  <div className="channel-group-title">Голосовой канал</div>
+                  <div className="channel-item active">
+                    <Volume2 size={15} />
+                    <span>Голосовая ({peers.length})</span>
+                  </div>
+                  <div className="voice-roster">
+                    {peers.map((p) => {
+                      const hasStream = Boolean(streams[p.peer_id]);
+                      return (
+                        <div
+                          className="voice-member"
+                          key={p.peer_id}
+                          onClick={() =>
+                            hasStream && toggleWatch(p.peer_id, watchingId !== p.peer_id)
+                          }
+                        >
+                          <span
+                            className={`avatar sm ${avatarColorClass(p.nickname)} ${
+                              p.speaking ? "speaking" : ""
+                            }`}
+                          >
+                            {initials(p.nickname)}
+                          </span>
+                          <span className="member-name">{p.nickname}</span>
+                          {hasStream && <span className="live-tag">LIVE</span>}
+                          {p.muted && <MicOff size={12} />}
+                          {p.deafened && <HeadphoneOff size={12} />}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+
+              {/* Voice Connection Strip */}
+              <div className="voice-status-strip">
+                <div className="voice-status-text">
+                  <span className="voice-status-ok">Голос подключён</span>
+                  <span className="voice-status-sub">Шифрование E2EE</span>
+                </div>
+                <div className="voice-strip-actions">
+                  <button
+                    className={`icon-btn ${isStreaming ? "active" : ""}`}
+                    onClick={() => (isStreaming ? stopShare() : setShareModal(true))}
+                    title={isStreaming ? "Остановить демку" : "Демонстрация экрана"}
+                  >
+                    {isStreaming ? <MonitorOff size={15} /> : <Monitor size={15} />}
+                  </button>
+                  <button
+                    className="icon-btn danger"
+                    onClick={handleLeave}
+                    title="Отключиться"
+                  >
+                    <PhoneOff size={15} />
+                  </button>
+                </div>
+              </div>
+
+              {/* User Profile Dock */}
+              <div className="user-dock">
+                <div className="mic-meter">
+                  <div
+                    className="mic-meter-fill"
+                    style={{ transform: `scaleX(${Math.min(1, micLevel * 1.4)})` }}
+                  />
+                </div>
+                <div className="user-dock-row">
+                  <div className="user-dock-id">
+                    <span className={`avatar sm ${avatarColorClass(nickname)}`}>
+                      {initials(nickname)}
+                      <span className="online-dot" />
+                    </span>
+                    <span className="user-dock-name">{nickname}</span>
+                  </div>
+                  <div className="user-dock-controls">
+                    <button
+                      className={`icon-btn ${audio.muted ? "danger" : ""}`}
+                      onClick={() => applyAudio({ muted: !audio.muted })}
+                      title={audio.muted ? "Включить микрофон" : "Выключить микрофон"}
                     >
-                      <span className={`avatar ${p.speaking ? "speaking" : ""}`}>
-                        {initials(p.nickname)}
+                      {audio.muted ? <MicOff size={15} /> : <Mic size={15} />}
+                    </button>
+                    <button
+                      className={`icon-btn ${audio.deafened ? "danger" : ""}`}
+                      onClick={() => applyAudio({ deafened: !audio.deafened })}
+                      title={audio.deafened ? "Включить звук" : "Отключить звук"}
+                    >
+                      {audio.deafened ? <HeadphoneOff size={15} /> : <Headphones size={15} />}
+                    </button>
+                    <button
+                      className="icon-btn"
+                      onClick={() => setSettingsOpen(true)}
+                      title="Настройки"
+                    >
+                      <Settings size={15} />
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </aside>
+
+            {/* 3. Center Stage + Chat */}
+            <section className="center-col">
+              <header className="channel-header">
+                <div className="channel-header-left">
+                  <Hash size={16} />
+                  <span className="channel-header-title">общий</span>
+                  <span className="channel-header-sub">
+                    Фото, файлы, голосовые и Ctrl+V из буфера
+                  </span>
+                </div>
+                <div className="channel-header-right">
+                  {toast && <span className="mono-stat">{toast}</span>}
+                  <button
+                    className={`icon-btn ${showMembers ? "active" : ""}`}
+                    onClick={() => setShowMembers((v) => !v)}
+                    title="Список участников"
+                  >
+                    <Users size={15} />
+                  </button>
+                </div>
+              </header>
+
+              {activeWatchMeta && watchingId && (
+                <VideoPlayer
+                  streamerId={watchingId}
+                  streamerNick={activeWatchNick}
+                  meta={activeWatchMeta}
+                  onClose={() => toggleWatch(watchingId, false)}
+                />
+              )}
+
+              {otherLiveStreams.map(([sid, meta]) => {
+                const nick = peers.find((p) => p.peer_id === sid)?.nickname || "Участник";
+                return (
+                  <div className="stream-banner" key={sid}>
+                    <div className="video-meta">
+                      <span className="live-dot" />
+                      <span>{nick} транслирует экран</span>
+                      <span className="mono-stat">
+                        {meta.width}x{meta.height}
                       </span>
-                      <span className="peer-name">
-                        {p.nickname}
-                        {isSelf ? " (вы)" : ""}
+                      <span className="mono-stat">{meta.fps} FPS</span>
+                    </div>
+                    <button className="btn btn-primary" onClick={() => toggleWatch(sid, true)}>
+                      Смотреть
+                    </button>
+                  </div>
+                );
+              })}
+
+              {error && (
+                <div className="room-error-wrap">
+                  <div className="error-box error-dismiss">
+                    <span>{error}</span>
+                    <button
+                      className="icon-btn"
+                      onClick={() => setError(null)}
+                      title="Скрыть ошибку"
+                    >
+                      <X size={13} />
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              <div
+                className={`chat-wrap ${dragOver ? "drag-over" : ""}`}
+                onDragEnter={(e) => {
+                  if (e.dataTransfer?.types.includes("Files")) {
+                    dragCounterRef.current++;
+                    setDragOver(true);
+                  }
+                }}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                }}
+                onDragLeave={() => {
+                  dragCounterRef.current = Math.max(0, dragCounterRef.current - 1);
+                  if (dragCounterRef.current === 0) setDragOver(false);
+                }}
+                onDrop={handleDrop}
+              >
+                <div className="chat-list">
+                  {messages.length === 0 ? (
+                    <div className="chat-welcome">
+                      <h3>Добро пожаловать в {room.room_name}</h3>
+                      <span>
+                        Сквозное шифрование XChaCha20-Poly1305. Перетащи файл, вставь скриншот по
+                        Ctrl+V или запиши голосовое.
                       </span>
-                      <span className="peer-icons">
+                    </div>
+                  ) : (
+                    messages.map((m) => {
+                      const replied =
+                        m.reply_to !== null
+                          ? messages.find((x) => x.id === m.reply_to)
+                          : null;
+                      const showImage = isSafeImage(m.attachment);
+                      return (
+                        <div className="msg-row" key={m.id}>
+                          <span className={`avatar ${avatarColorClass(m.sender_nick)}`}>
+                            {initials(m.sender_nick)}
+                          </span>
+                          <div className="msg-body">
+                            {replied && (
+                              <div className="msg-reply-ref">
+                                {replied.sender_nick}:{" "}
+                                {replied.text || replied.attachment?.name || "Вложение"}
+                              </div>
+                            )}
+                            <div className="msg-head">
+                              <span className="msg-author">{m.sender_nick}</span>
+                              <span className="msg-time">{formatTime(m.timestamp_ms)}</span>
+                            </div>
+                            {m.text && <div className="msg-text">{m.text}</div>}
+
+                            {showImage && m.attachment && (
+                              <div>
+                                <img
+                                  className="msg-image"
+                                  src={`data:${m.attachment.mime};base64,${m.attachment.data_b64}`}
+                                  alt={m.attachment.name}
+                                  onClick={() =>
+                                    setLightboxSrc(
+                                      `data:${m.attachment!.mime};base64,${m.attachment!.data_b64}`
+                                    )
+                                  }
+                                />
+                              </div>
+                            )}
+
+                            {m.attachment?.kind === "Voice" && (
+                              <VoiceNotePlayer
+                                mime={m.attachment.mime}
+                                dataB64={m.attachment.data_b64}
+                                durationMs={m.attachment.duration_ms}
+                              />
+                            )}
+
+                            {m.attachment && !showImage && m.attachment.kind !== "Voice" && (
+                              <div className="file-card">
+                                <FileText size={20} />
+                                <div className="file-meta">
+                                  <span className="file-name">{m.attachment.name}</span>
+                                  <span className="file-size mono">
+                                    {formatBytes(m.attachment.size)}
+                                  </span>
+                                </div>
+                                <button
+                                  className="icon-btn"
+                                  onClick={() => saveAttachment(m.attachment!)}
+                                  title="Сохранить файл"
+                                >
+                                  <Download size={15} />
+                                </button>
+                              </div>
+                            )}
+                          </div>
+
+                          <div className="msg-hover-actions">
+                            <button
+                              className="icon-btn"
+                              onClick={() => setReplySynced(m)}
+                              title="Ответить"
+                            >
+                              <Reply size={13} />
+                            </button>
+                            {m.text && (
+                              <button
+                                className="icon-btn"
+                                onClick={() => copyText(m.text)}
+                                title="Копировать текст"
+                              >
+                                <Copy size={13} />
+                              </button>
+                            )}
+                            {m.attachment && (
+                              <button
+                                className="icon-btn"
+                                onClick={() => saveAttachment(m.attachment!)}
+                                title="Сохранить вложение"
+                              >
+                                <Download size={13} />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })
+                  )}
+                  <div ref={chatEndRef} />
+                </div>
+
+                {/* Composer */}
+                <div className="composer-wrap">
+                  {replyTo && (
+                    <div className="composer-banner">
+                      <span>
+                        Ответ для {replyTo.sender_nick}:{" "}
+                        {(replyTo.text || replyTo.attachment?.name || "Вложение").slice(0, 60)}
+                      </span>
+                      <button className="icon-btn" onClick={() => setReplySynced(null)}>
+                        <X size={13} />
+                      </button>
+                    </div>
+                  )}
+
+                  {pendingAttachment && (
+                    <div className="composer-banner">
+                      <div className="composer-preview-left">
+                        {isSafeImage(pendingAttachment) ? (
+                          <img
+                            className="composer-thumb"
+                            src={`data:${pendingAttachment.mime};base64,${pendingAttachment.data_b64}`}
+                            alt={pendingAttachment.name}
+                          />
+                        ) : (
+                          <FileText size={16} />
+                        )}
+                        <span>{pendingAttachment.name}</span>
+                        <span className="mono-stat">
+                          {formatBytes(pendingAttachment.size)}
+                        </span>
+                      </div>
+                      <button
+                        className="icon-btn"
+                        onClick={() => {
+                          attachReqIdRef.current++;
+                          setPendingAttachment(null);
+                        }}
+                      >
+                        <X size={13} />
+                      </button>
+                    </div>
+                  )}
+
+                  <div className="composer-bar">
+                    <input
+                      ref={fileInputRef}
+                      type="file"
+                      hidden
+                      onChange={async (e) => {
+                        const f = e.target.files?.[0];
+                        e.target.value = "";
+                        if (f) await attachFileBlob(f);
+                      }}
+                    />
+                    <button
+                      className="icon-btn"
+                      onClick={() => fileInputRef.current?.click()}
+                      title="Прикрепить фото или файл"
+                    >
+                      <Paperclip size={16} />
+                    </button>
+
+                    {recording ? (
+                      <div className="composer-rec">
+                        <span className="live-dot" />
+                        <span className="mono">Запись голосового: {recSec}s</span>
+                      </div>
+                    ) : (
+                      <input
+                        className="composer-input"
+                        value={chatInput}
+                        onChange={(e) => setChatInput(e.target.value)}
+                        onPaste={handlePaste}
+                        onKeyDown={(e) =>
+                          e.key === "Enter" && !e.nativeEvent.isComposing && handleSendChat()
+                        }
+                        placeholder="Написать в #общий (Ctrl+V для фото)..."
+                      />
+                    )}
+
+                    <button
+                      className={`icon-btn ${recording ? "danger" : ""}`}
+                      onClick={toggleVoiceNoteRecord}
+                      title={recording ? "Отправить голосовое" : "Записать голосовое сообщение"}
+                    >
+                      {recording ? <Square size={15} /> : <Mic size={16} />}
+                    </button>
+
+                    {!recording && (
+                      <button
+                        className="btn btn-primary"
+                        disabled={!chatInput.trim() && !pendingAttachment}
+                        onClick={handleSendChat}
+                        title="Отправить"
+                      >
+                        <Send size={14} />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            {/* 4. Right Members Panel */}
+            {showMembers && (
+              <aside className="members-panel">
+                <div className="channel-group-title">В сети ({peers.length})</div>
+                {peers.map((p) => {
+                  const vol = peerVolumes[p.peer_id] ?? 100;
+                  const hasStream = Boolean(streams[p.peer_id]);
+                  const isSelf = p.peer_id === room.my_peer_id;
+                  return (
+                    <div className="member-card" key={p.peer_id}>
+                      <div
+                        className={`member-row ${isSelf ? "is-self" : ""}`}
+                        onClick={() =>
+                          !isSelf &&
+                          setSelectedPeer((cur) => (cur === p.peer_id ? null : p.peer_id))
+                        }
+                      >
+                        <span
+                          className={`avatar sm ${avatarColorClass(p.nickname)} ${
+                            p.speaking ? "speaking" : ""
+                          }`}
+                        >
+                          {initials(p.nickname)}
+                          <span className="online-dot" />
+                        </span>
+                        <span className="member-name">
+                          {p.nickname}
+                          {isSelf ? " (вы)" : ""}
+                        </span>
                         {hasStream && (
                           <button
                             className="live-tag"
@@ -508,161 +1308,37 @@ export default function App() {
                             LIVE
                           </button>
                         )}
-                        {p.muted && <MicOff size={13} />}
-                        {p.deafened && <HeadphoneOff size={13} />}
-                      </span>
-                    </div>
-
-                    {selectedPeer === p.peer_id && !isSelf && (
-                      <div className="peer-vol">
-                        <input
-                          type="range"
-                          min={0}
-                          max={200}
-                          value={vol}
-                          onChange={(e) => {
-                            const v = Number(e.target.value);
-                            setPeerVolumes((prev) => ({ ...prev, [p.peer_id]: v }));
-                            invoke("cmd_set_peer_volume", {
-                              peerId: p.peer_id,
-                              volume: v / 100,
-                            }).catch(() => {});
-                          }}
-                        />
-                        <span>{vol}%</span>
                       </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
 
-            <div className="voice-dock">
-              <div className="mic-meter">
-                <div
-                  className="mic-meter-fill"
-                  style={{ transform: `scaleX(${Math.min(1, micLevel * 1.4)})` }}
-                />
-              </div>
-              <div className="dock-controls">
-                <button
-                  className={`icon-btn ${audio.muted ? "danger" : ""}`}
-                  onClick={() => applyAudio({ muted: !audio.muted })}
-                  title={audio.muted ? "Включить микрофон" : "Выключить микрофон"}
-                >
-                  {audio.muted ? <MicOff size={15} /> : <Mic size={15} />}
-                </button>
-                <button
-                  className={`icon-btn ${audio.deafened ? "danger" : ""}`}
-                  onClick={() => applyAudio({ deafened: !audio.deafened })}
-                  title={audio.deafened ? "Включить звук" : "Отключить звук"}
-                >
-                  {audio.deafened ? <HeadphoneOff size={15} /> : <Headphones size={15} />}
-                </button>
-                <button
-                  className={`icon-btn ${isStreaming ? "active" : ""}`}
-                  onClick={() => (isStreaming ? stopShare() : setShareModal(true))}
-                  title={isStreaming ? "Остановить демку" : "Демонстрация экрана"}
-                >
-                  {isStreaming ? <MonitorOff size={15} /> : <Monitor size={15} />}
-                </button>
-                <button
-                  className="icon-btn danger"
-                  onClick={handleLeave}
-                  title="Выйти из комнаты"
-                >
-                  <LogOut size={15} />
-                </button>
-              </div>
-            </div>
-          </aside>
-
-          <section className="main-col">
-            {activeWatchMeta && watchingId && (
-              <VideoPlayer
-                streamerId={watchingId}
-                streamerNick={activeWatchNick}
-                meta={activeWatchMeta}
-                onClose={() => toggleWatch(watchingId, false)}
-              />
-            )}
-
-            {otherLiveStreams.map(([sid, meta]) => {
-              const nick = peers.find((p) => p.peer_id === sid)?.nickname || "Участник";
-              return (
-                <div className="stream-banner" key={sid}>
-                  <div className="video-meta">
-                    <span className="live-dot" />
-                    <span>{nick} транслирует экран</span>
-                    <span className="mono-stat">
-                      {meta.width}x{meta.height}
-                    </span>
-                    <span className="mono-stat">{meta.fps} FPS</span>
-                  </div>
-                  <button className="btn btn-primary" onClick={() => toggleWatch(sid, true)}>
-                    Смотреть
-                  </button>
-                </div>
-              );
-            })}
-
-            {error && (
-              <div className="room-error-wrap">
-                <div className="error-box error-dismiss">
-                  <span>{error}</span>
-                  <button
-                    className="icon-btn"
-                    onClick={() => setError(null)}
-                    title="Скрыть ошибку"
-                  >
-                    <X size={13} />
-                  </button>
-                </div>
-              </div>
-            )}
-
-            <div className="chat-wrap">
-              <div className="chat-list">
-                {messages.length === 0 ? (
-                  <div className="chat-empty">Чат зашифрован E2EE (XChaCha20-Poly1305)</div>
-                ) : (
-                  messages.map((m) => (
-                    <div className="chat-msg" key={m.id}>
-                      <div className="chat-msg-head">
-                        <span className="chat-nick">{m.sender_nick}</span>
-                        <span className="chat-time">{formatTime(m.timestamp_ms)}</span>
-                      </div>
-                      <div className="chat-text">{m.text}</div>
+                      {selectedPeer === p.peer_id && !isSelf && (
+                        <div className="peer-vol">
+                          <input
+                            type="range"
+                            min={0}
+                            max={200}
+                            value={vol}
+                            onChange={(e) => {
+                              const v = Number(e.target.value);
+                              setPeerVolumes((prev) => ({ ...prev, [p.peer_id]: v }));
+                              invoke("cmd_set_peer_volume", {
+                                peerId: p.peer_id,
+                                volume: v / 100,
+                              }).catch(() => {});
+                            }}
+                          />
+                          <span>{vol}%</span>
+                        </div>
+                      )}
                     </div>
-                  ))
-                )}
-                <div ref={chatEndRef} />
-              </div>
+                  );
+                })}
+              </aside>
+            )}
+          </>
+        )}
+      </div>
 
-              <div className="chat-input-bar">
-                <input
-                  className="input"
-                  value={chatInput}
-                  onChange={(e) => setChatInput(e.target.value)}
-                  onKeyDown={(e) =>
-                    e.key === "Enter" && !e.nativeEvent.isComposing && handleSendChat()
-                  }
-                  placeholder="Сообщение в комнату..."
-                />
-                <button
-                  className="btn btn-primary"
-                  disabled={!chatInput.trim()}
-                  onClick={handleSendChat}
-                  title="Отправить"
-                >
-                  <Send size={14} />
-                </button>
-              </div>
-            </div>
-          </section>
-        </main>
-      )}
-
+      {/* Screen share modal */}
       {shareModal && (
         <div className="modal-backdrop" onClick={() => setShareModal(false)}>
           <div className="modal-card" onClick={(e) => e.stopPropagation()}>
@@ -724,6 +1400,7 @@ export default function App() {
         </div>
       )}
 
+      {/* Audio settings modal */}
       {settingsOpen && (
         <div className="modal-backdrop" onClick={() => setSettingsOpen(false)}>
           <div className="modal-card" onClick={(e) => e.stopPropagation()}>
@@ -825,6 +1502,13 @@ export default function App() {
         </div>
       )}
 
+      {/* Image Lightbox */}
+      {lightboxSrc && (
+        <div className="modal-backdrop" onClick={() => setLightboxSrc(null)}>
+          <img className="lightbox-img" src={lightboxSrc} alt="Просмотр изображения" />
+        </div>
+      )}
+
       <footer className="statusbar">
         <div className="status-left">
           <span className={`status-dot ${room ? "ok" : ""}`} />
@@ -836,7 +1520,7 @@ export default function App() {
           )}
           <span>{audio.noise_suppression ? "RNNoise ON" : "RNNoise OFF"}</span>
         </div>
-        <div>v1.0.1 / P2P / w3ritt</div>
+        <div>v1.1.0 / P2P / w3ritt</div>
       </footer>
     </div>
   );

@@ -51,12 +51,24 @@ export interface StreamMeta {
   bitrate_kbps: number;
 }
 
+export type AttachmentKind = "Image" | "Voice" | "File";
+
+export interface ChatAttachment {
+  kind: AttachmentKind;
+  name: string;
+  mime: string;
+  size: number;
+  data_b64: string;
+  duration_ms: number | null;
+}
+
 export interface ChatMessage {
   id: number;
   sender_id: string;
   sender_nick: string;
   text: string;
   reply_to: number | null;
+  attachment: ChatAttachment | null;
   timestamp_ms: number;
 }
 
@@ -75,6 +87,11 @@ export interface VideoFramePayload {
   timestamp_us: number;
   is_keyframe: boolean;
   data_b64: string;
+}
+
+export interface RecentRoom {
+  name: string;
+  code: string;
 }
 
 export const DEFAULT_AUDIO_SETTINGS: AudioSettings = {

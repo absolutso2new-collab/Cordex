@@ -63,17 +63,33 @@ export function VideoPlayer({ streamerId, streamerNick, meta, onClose }: Props) 
       return;
     }
 
-    let disposed = false;
+    let disposed = { current: false };
     let decoder: VideoDecoder | null = null;
+    let activeCodec = "";
+    let forceSoftware = false;
+    let gotOutput = false;
     let waitingForKey = true;
     let framesInWindow = 0;
     let lastFpsTick = performance.now();
+
+    const closeDecoder = () => {
+      if (decoder && decoder.state !== "closed") {
+        try {
+          decoder.close();
+        } catch {
+          // ignore
+        }
+      }
+      decoder = null;
+      activeCodec = "";
+    };
 
     const makeDecoder = () =>
       new VideoDecoder({
         output: (frame) => {
           try {
-            if (disposed) return;
+            if (disposed.current) return;
+            gotOutput = true;
             const canvas = canvasRef.current;
             if (canvas) {
               if (
@@ -100,33 +116,51 @@ export function VideoPlayer({ streamerId, streamerNick, meta, onClose }: Props) 
           }
         },
         error: () => {
-          // Recover cleanly on next keyframe instead of staying stuck in closed state
+          if (!gotOutput && !forceSoftware) {
+            forceSoftware = true;
+          }
           waitingForKey = true;
-          decoder = null;
+          closeDecoder();
         },
       });
 
     const configureForKeyframe = (data: Uint8Array) => {
       const codec = parseAvcCodecFromAnnexB(data);
-      const dec = makeDecoder();
+      closeDecoder();
+      const firstAccel = forceSoftware ? "prefer-software" : "prefer-hardware";
+      const dec1 = makeDecoder();
       try {
-        dec.configure({
+        dec1.configure({
           codec,
-          hardwareAcceleration: "prefer-hardware",
+          hardwareAcceleration: firstAccel,
           optimizeForLatency: true,
         });
-        decoder = dec;
+        decoder = dec1;
+        activeCodec = codec;
         setDecoderErr(null);
       } catch {
         try {
-          dec.configure({
+          if (dec1.state !== "closed") dec1.close();
+        } catch {
+          // ignore
+        }
+        forceSoftware = true;
+        const dec2 = makeDecoder();
+        try {
+          dec2.configure({
             codec,
             hardwareAcceleration: "prefer-software",
             optimizeForLatency: true,
           });
-          decoder = dec;
+          decoder = dec2;
+          activeCodec = codec;
           setDecoderErr(null);
         } catch (e) {
+          try {
+            if (dec2.state !== "closed") dec2.close();
+          } catch {
+            // ignore
+          }
           setDecoderErr(String(e));
         }
       }
@@ -134,23 +168,24 @@ export function VideoPlayer({ streamerId, streamerNick, meta, onClose }: Props) 
 
     let unlisten: (() => void) | null = null;
     listen<VideoFramePayload>("cordex://video-frame", (ev) => {
-      if (disposed) return;
+      if (disposed.current) return;
       const p = ev.payload;
       if (p.sender_id !== streamerId && p.sender_id !== "remote") return;
       if (waitingForKey && !p.is_keyframe) return;
 
       const data = base64ToUint8(p.data_b64);
 
-      if (!decoder || decoder.state !== "configured") {
-        if (!p.is_keyframe) {
-          waitingForKey = true;
-          return;
+      if (p.is_keyframe) {
+        const nextCodec = parseAvcCodecFromAnnexB(data);
+        if (!decoder || decoder.state !== "configured" || nextCodec !== activeCodec) {
+          configureForKeyframe(data);
         }
-        configureForKeyframe(data);
+      } else if (!decoder || decoder.state !== "configured") {
+        waitingForKey = true;
+        return;
       }
       if (!decoder || decoder.state !== "configured") return;
 
-      // Never drop keyframes; if delta queue backs up, drop and wait for next keyframe
       if (!p.is_keyframe && decoder.decodeQueueSize > 3) {
         waitingForKey = true;
         return;
@@ -168,20 +203,14 @@ export function VideoPlayer({ streamerId, streamerNick, meta, onClose }: Props) 
         waitingForKey = true;
       }
     }).then((fn) => {
-      if (disposed) fn();
+      if (disposed.current) fn();
       else unlisten = fn;
     });
 
     return () => {
-      disposed = true;
+      disposed.current = true;
       if (unlisten) unlisten();
-      if (decoder && decoder.state !== "closed") {
-        try {
-          decoder.close();
-        } catch {
-          // ignore
-        }
-      }
+      closeDecoder();
       if (pinnedRef.current) {
         pinnedRef.current = false;
         invoke("cmd_set_always_on_top", { enabled: false }).catch(() => {});
