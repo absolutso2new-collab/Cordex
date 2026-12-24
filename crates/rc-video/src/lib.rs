@@ -237,7 +237,10 @@ impl ScreenStreamer {
         let wake_clone = wake.clone();
         let streamer_short = short_peer_id(&my_peer_id);
 
-        tokio::spawn(async move {
+        let rt = tokio::runtime::Handle::try_current()
+            .map_err(|_| anyhow!("Tokio runtime is required to start screen capture"))?;
+
+        rt.spawn(async move {
             let mut frame_id: u32 = 0;
             let start_ts = Instant::now();
             let mut fast_failures: u32 = 0;
@@ -357,8 +360,6 @@ impl ScreenStreamer {
                             buf,
                             "-g".into(),
                             gop,
-                            "-header_insertion_mode".into(),
-                            "idr".into(),
                         ]);
                     }
                     GpuVendor::Intel => {

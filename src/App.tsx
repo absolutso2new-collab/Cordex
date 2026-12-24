@@ -836,7 +836,7 @@ export default function App() {
           )}
           <span>{audio.noise_suppression ? "RNNoise ON" : "RNNoise OFF"}</span>
         </div>
-        <div>v1.0.0 / P2P / w3ritt</div>
+        <div>v1.0.1 / P2P / w3ritt</div>
       </footer>
     </div>
   );

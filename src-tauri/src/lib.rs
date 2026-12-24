@@ -393,7 +393,7 @@ struct StartShareArgs {
 }
 
 #[tauri::command]
-fn cmd_start_screen_share(
+async fn cmd_start_screen_share(
     app: AppHandle,
     state: State<'_, AppState>,
     args: StartShareArgs,
