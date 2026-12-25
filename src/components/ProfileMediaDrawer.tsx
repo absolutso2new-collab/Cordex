@@ -77,9 +77,20 @@ export function ProfileMediaDrawer({
         const matches = m.text.match(URL_RE);
         if (matches) {
           for (const rawUrl of matches) {
-            const url = rawUrl.replace(/[.,)!?;:]+$/, "");
-            if (url.length > 8) {
-              l.push({ id: m.id, url, author: m.sender_nick });
+            let url = rawUrl.replace(/[.,!?;:]+$/, "");
+            while (url.endsWith(")")) {
+              const opens = (url.match(/\(/g) || []).length;
+              const closes = (url.match(/\)/g) || []).length;
+              if (closes > opens) url = url.slice(0, -1);
+              else break;
+            }
+            try {
+              const parsed = new URL(url);
+              if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+                l.push({ id: m.id, url: parsed.href, author: m.sender_nick });
+              }
+            } catch {
+              // ignore invalid URL
             }
           }
         }

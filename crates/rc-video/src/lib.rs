@@ -59,32 +59,39 @@ impl Default for StreamConfig {
     }
 }
 
-/// Locate ffmpeg binary in PATH or local Cordex directory without flashing a console.
+/// Safely locate `ffmpeg.exe` without spawning `where.exe` (prevents CWD/PATH hijacking).
 pub fn find_ffmpeg() -> Option<PathBuf> {
-    let mut cmd = std::process::Command::new("where");
-    cmd.arg("ffmpeg").stdout(Stdio::piped()).stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    if let Ok(out) = cmd.output() {
-        if out.status.success() {
-            if let Some(first) = String::from_utf8_lossy(&out.stdout).lines().next() {
-                let p = PathBuf::from(first.trim());
+    // 1. Bundled next to current executable
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for rel in ["ffmpeg.exe", "ffmpeg\\ffmpeg.exe"] {
+                let p = dir.join(rel);
                 if p.is_file() {
-                    return Some(p);
+                    return std::fs::canonicalize(p).ok();
                 }
             }
         }
     }
+    // 2. Local AppData Cordex directory
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
         let bundled = PathBuf::from(&local)
             .join("Cordex")
             .join("ffmpeg")
             .join("ffmpeg.exe");
         if bundled.is_file() {
-            return Some(bundled);
+            return std::fs::canonicalize(bundled).ok();
+        }
+    }
+    // 3. Absolute directories in PATH only (skip empty/relative entries like ".")
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            if !dir.is_absolute() {
+                continue;
+            }
+            let cand = dir.join("ffmpeg.exe");
+            if cand.is_file() {
+                return std::fs::canonicalize(cand).ok();
+            }
         }
     }
     None
@@ -138,8 +145,28 @@ fn run_hidden_sync(bin: &Path, args: &[&str]) -> Option<String> {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    let out = cmd.output().ok()?;
-    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    let mut child = cmd.spawn().ok()?;
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        let _ = stdout.by_ref().take(512 * 1024).read_to_end(&mut buf);
+        buf
+    });
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(4) {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                let bytes = reader.join().unwrap_or_default();
+                return Some(String::from_utf8_lossy(&bytes).into_owned());
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(_) => break,
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    None
 }
 
 fn probe_encoder(ffmpeg: &Path, encoder: &str) -> bool {
@@ -213,8 +240,9 @@ impl ScreenStreamer {
     pub fn stop(&self) {
         self.stop_flag.store(true, Ordering::SeqCst);
         self.wake.notify_one();
+        // Keep Child in slot so background loop awaits exit cleanly (prevents DXGI/NVENC lock race)
         if let Ok(mut g) = self.active_child.lock() {
-            if let Some(mut c) = g.take() {
+            if let Some(c) = g.as_mut() {
                 let _ = c.start_kill();
             }
         }
@@ -238,6 +266,11 @@ impl ScreenStreamer {
         let bitrate = cfg.bitrate_kbps.clamp(1000, 30000);
         let width = cfg.width.clamp(640, 3840) & !1;
         let height = cfg.height.clamp(360, 2160) & !1;
+        let monitor_index = cfg.monitor_index.min(16);
+        let safe_window_title = cfg.window_title.and_then(|t| {
+            let clean: String = t.chars().filter(|c| !c.is_control()).take(256).collect();
+            if clean.is_empty() { None } else { Some(clean) }
+        });
 
         let meta = StreamMeta {
             width,
@@ -299,7 +332,7 @@ impl ScreenStreamer {
                     "low_delay".into(),
                 ];
 
-                if let Some(ref title) = cfg.window_title {
+                if let Some(ref title) = safe_window_title {
                     args.extend([
                         "-f".into(),
                         "gdigrab".into(),
@@ -316,8 +349,7 @@ impl ScreenStreamer {
                         "lavfi".into(),
                         "-i".into(),
                         format!(
-                            "ddagrab=framerate={fps}:output_idx={}:draw_mouse=1:output_fmt=bgra,hwdownload,format=bgra,scale={width}:{height}:flags=fast_bilinear,format=nv12",
-                            cfg.monitor_index
+                            "ddagrab=framerate={fps}:output_idx={monitor_index}:draw_mouse=1:output_fmt=bgra,hwdownload,format=bgra,scale={width}:{height}:flags=fast_bilinear,format=nv12"
                         ),
                     ]);
                 } else {
@@ -405,6 +437,8 @@ impl ScreenStreamer {
                             buf,
                             "-bf".into(),
                             "0".into(),
+                            "-idr_interval".into(),
+                            "1".into(),
                             "-g".into(),
                             gop,
                         ]);
@@ -544,14 +578,14 @@ impl ScreenStreamer {
                 {
                     if launch_ts.elapsed() < Duration::from_secs(2) {
                         fast_failures += 1;
-                        if use_ddagrab && cfg.window_title.is_none() {
-                            warn!("ddagrab exited immediately, falling back to gdigrab");
-                            use_ddagrab = false;
-                            continue;
-                        }
                         if active_vendor != GpuVendor::Cpu {
                             warn!("HW encoder failed, falling back to CPU libx264");
                             active_vendor = GpuVendor::Cpu;
+                            continue;
+                        }
+                        if use_ddagrab && safe_window_title.is_none() {
+                            warn!("ddagrab exited immediately, falling back to gdigrab");
+                            use_ddagrab = false;
                             continue;
                         }
                         if fast_failures >= 5 {

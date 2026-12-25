@@ -23,7 +23,7 @@ function base64ToUint8(b64: string): Uint8Array {
 
 /** Extract `avc1.PPCCLL` codec string from Annex-B SPS NAL unit inside a keyframe. */
 function parseAvcCodecFromAnnexB(data: Uint8Array): string {
-  for (let i = 0; i + 7 < data.length; i++) {
+  for (let i = 0; i + 6 < data.length; i++) {
     let scLen = 0;
     if (data[i] === 0 && data[i + 1] === 0 && data[i + 2] === 1) scLen = 3;
     else if (
@@ -42,10 +42,10 @@ function parseAvcCodecFromAnnexB(data: Uint8Array): string {
         const level = data[i + scLen + 3].toString(16).padStart(2, "0").toUpperCase();
         return `avc1.${profile}${compat}${level}`;
       }
-      i += scLen;
+      i += scLen - 1;
     }
   }
-  return "avc1.4D4033"; // Main Profile Level 5.1 fallback (up to 4K60)
+  return "avc1.4D4034"; // Main Profile Level 5.2 fallback (up to 4K60)
 }
 
 export function VideoPlayer({ streamerId, streamerNick, meta, onClose }: Props) {
@@ -58,8 +58,18 @@ export function VideoPlayer({ streamerId, streamerNick, meta, onClose }: Props) 
   const [decoderErr, setDecoderErr] = useState<string | null>(null);
 
   useEffect(() => {
+    return () => {
+      if (pinnedRef.current) {
+        pinnedRef.current = false;
+        invoke("cmd_set_always_on_top", { enabled: false }).catch(() => {});
+      }
+    };
+  }, []);
+
+  useEffect(() => {
     setDecoderErr(null);
     setHasFrame(false);
+    setFps(0);
     if (typeof VideoDecoder === "undefined") {
       setDecoderErr("WebCodecs VideoDecoder недоступен");
       return;
@@ -70,6 +80,8 @@ export function VideoPlayer({ streamerId, streamerNick, meta, onClose }: Props) 
     let activeCodec = "";
     let forceSoftware = false;
     let gotOutput = false;
+    let consecutiveErrors = 0;
+    let lastFrameId: number | null = null;
     let waitingForKey = true;
     let framesInWindow = 0;
     let lastFpsTick = performance.now();
@@ -92,6 +104,7 @@ export function VideoPlayer({ streamerId, streamerNick, meta, onClose }: Props) 
         output: (frame) => {
           try {
             if (disposed.current || decoder !== selfDec) return;
+            consecutiveErrors = 0;
             if (!gotOutput) {
               gotOutput = true;
               setHasFrame(true);
@@ -123,8 +136,10 @@ export function VideoPlayer({ streamerId, streamerNick, meta, onClose }: Props) 
         },
         error: (err) => {
           if (disposed.current || decoder !== selfDec) return;
-          if (!gotOutput && !forceSoftware) {
+          consecutiveErrors++;
+          if (!forceSoftware && (!gotOutput || consecutiveErrors >= 3)) {
             forceSoftware = true;
+            consecutiveErrors = 0;
           } else if (!gotOutput && forceSoftware) {
             setDecoderErr(err.message || "Ошибка декодирования видеопотока");
           }
@@ -184,7 +199,12 @@ export function VideoPlayer({ streamerId, streamerNick, meta, onClose }: Props) 
       if (p.sender_id !== streamerId) return;
       if (waitingForKey && !p.is_keyframe) return;
 
-      const data = base64ToUint8(p.data_b64);
+      let data: Uint8Array;
+      try {
+        data = base64ToUint8(p.data_b64);
+      } catch {
+        return;
+      }
 
       if (p.is_keyframe) {
         const nextCodec = parseAvcCodecFromAnnexB(data);
@@ -197,12 +217,18 @@ export function VideoPlayer({ streamerId, streamerNick, meta, onClose }: Props) 
       }
       if (!decoder || decoder.state !== "configured") return;
 
-      if (!p.is_keyframe && decoder.decodeQueueSize > 3) {
+      if (!p.is_keyframe && lastFrameId !== null && ((lastFrameId + 1) >>> 0) !== p.frame_id) {
+        waitingForKey = true;
+        return;
+      }
+
+      if (!p.is_keyframe && decoder.decodeQueueSize > 6) {
         waitingForKey = true;
         return;
       }
 
       waitingForKey = false;
+      lastFrameId = p.frame_id;
       try {
         const chunk = new EncodedVideoChunk({
           type: p.is_keyframe ? "key" : "delta",
@@ -222,10 +248,6 @@ export function VideoPlayer({ streamerId, streamerNick, meta, onClose }: Props) 
       disposed.current = true;
       if (unlisten) unlisten();
       closeDecoder();
-      if (pinnedRef.current) {
-        pinnedRef.current = false;
-        invoke("cmd_set_always_on_top", { enabled: false }).catch(() => {});
-      }
     };
   }, [streamerId]);
 
@@ -236,7 +258,8 @@ export function VideoPlayer({ streamerId, streamerNick, meta, onClose }: Props) 
     try {
       await invoke("cmd_set_always_on_top", { enabled: next });
     } catch {
-      // ignore
+      setPinned(!next);
+      pinnedRef.current = !next;
     }
   };
 

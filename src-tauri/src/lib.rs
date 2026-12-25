@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -60,12 +60,13 @@ struct ActiveSession {
     streamer: Option<ScreenStreamer>,
     audio_settings: AudioSettings,
     is_streaming: bool,
-    local_preview: bool,
+    local_preview: Arc<AtomicBool>,
     remote_viewers: u32,
 }
 
 impl ActiveSession {
     fn shutdown(&mut self) {
+        self.local_preview.store(false, Ordering::Relaxed);
         if let Some(s) = self.streamer.take() {
             s.stop();
         }
@@ -75,7 +76,7 @@ impl ActiveSession {
 
     fn sync_viewer_count(&self) {
         if let Some(st) = self.streamer.as_ref() {
-            let total = self.remote_viewers + u32::from(self.local_preview);
+            let total = self.remote_viewers + u32::from(self.local_preview.load(Ordering::Relaxed));
             st.set_viewer_count(total);
         }
     }
@@ -109,7 +110,6 @@ async fn cmd_host_room(
     nickname: String,
 ) -> Result<RoomSnapshotPayload, String> {
     let gen = state.connect_gen.fetch_add(1, Ordering::SeqCst) + 1;
-    cleanup_session(&state);
     let handle = host_room(room_name, nickname)
         .await
         .map_err(|e| format!("{e:#}"))?;
@@ -124,7 +124,6 @@ async fn cmd_join_room(
     nickname: String,
 ) -> Result<RoomSnapshotPayload, String> {
     let gen = state.connect_gen.fetch_add(1, Ordering::SeqCst) + 1;
-    cleanup_session(&state);
     let handle = join_room(invite_code, nickname)
         .await
         .map_err(|e| format!("{e:#}"))?;
@@ -132,20 +131,30 @@ async fn cmd_join_room(
 }
 
 fn cleanup_session(state: &AppState) {
-    if let Ok(mut g) = state.session.lock() {
-        if let Some(mut s) = g.take() {
-            s.shutdown();
-        }
+    let prev = state
+        .session
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if let Some(mut s) = prev {
+        s.shutdown();
     }
 }
 
-fn cleanup_session_if_id(session_arc: &Arc<Mutex<Option<ActiveSession>>>, target_id: u64) {
-    if let Ok(mut g) = session_arc.lock() {
+fn cleanup_session_if_id(session_arc: &Arc<Mutex<Option<ActiveSession>>>, target_id: u64) -> bool {
+    let prev = {
+        let mut g = session_arc.lock().unwrap_or_else(|e| e.into_inner());
         if g.as_ref().map(|s| s.session_id) == Some(target_id) {
-            if let Some(mut s) = g.take() {
-                s.shutdown();
-            }
+            g.take()
+        } else {
+            None
         }
+    };
+    if let Some(mut s) = prev {
+        s.shutdown();
+        true
+    } else {
+        false
     }
 }
 
@@ -191,9 +200,13 @@ async fn attach_room_session(
     // Do NOT auto-start voice call when entering a room; user joins voice / calls explicitly.
     let sid = state.next_session_id.fetch_add(1, Ordering::SeqCst) + 1;
     let session_arc = state.session.clone();
-    {
-        let mut g = session_arc.lock().map_err(|_| "State lock poisoned")?;
-        if let Some(mut old) = g.replace(ActiveSession {
+    let old_session = {
+        let mut g = session_arc.lock().unwrap_or_else(|e| e.into_inner());
+        if state.connect_gen.load(Ordering::SeqCst) != gen {
+            let _ = handle.cmd_tx.send(NetCommand::Disconnect);
+            return Err("Подключение отменено".into());
+        }
+        g.replace(ActiveSession {
             session_id: sid,
             voice_gen: 0,
             cmd_tx: handle.cmd_tx.clone(),
@@ -204,11 +217,12 @@ async fn attach_room_session(
             streamer: None,
             audio_settings,
             is_streaming: false,
-            local_preview: false,
+            local_preview: Arc::new(AtomicBool::new(false)),
             remote_viewers: 0,
-        }) {
-            old.shutdown();
-        }
+        })
+    };
+    if let Some(mut old) = old_session {
+        old.shutdown();
     }
 
     // Event pump: resilient to broadcast Lagged errors
@@ -220,7 +234,12 @@ async fn attach_room_session(
             let ev = match rx.recv().await {
                 Ok(e) => e,
                 Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(broadcast::error::RecvError::Closed) => break,
+                Err(broadcast::error::RecvError::Closed) => {
+                    if cleanup_session_if_id(&sess_ev, sid) {
+                        let _ = app_ev.emit("cordex://disconnected", "Соединение закрыто");
+                    }
+                    break;
+                }
             };
             match ev {
                 NetEvent::PeerJoined(p) => {
@@ -230,8 +249,10 @@ async fn attach_room_session(
                     let _ = app_ev.emit("cordex://peer-updated", p);
                 }
                 NetEvent::PeerLeft { peer_id } => {
-                    if let Ok(g) = sess_ev.lock() {
-                        if let Some(s) = g.as_ref().filter(|s| s.session_id == sid) {
+                    {
+                        let mut g = sess_ev.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(s) = g.as_mut().filter(|s| s.session_id == sid) {
+                            s.peer_volumes.remove(&peer_id);
                             if let Some(v) = s.voice.as_ref() {
                                 v.remove_peer(&peer_id);
                             }
@@ -283,8 +304,9 @@ async fn attach_room_session(
                     );
                 }
                 NetEvent::Disconnected { reason } => {
-                    cleanup_session_if_id(&sess_ev, sid);
-                    let _ = app_ev.emit("cordex://disconnected", reason);
+                    if cleanup_session_if_id(&sess_ev, sid) {
+                        let _ = app_ev.emit("cordex://disconnected", reason);
+                    }
                     break;
                 }
                 NetEvent::Connected { .. } => {}
@@ -432,7 +454,12 @@ fn cmd_send_chat(
     reply_to: Option<u64>,
     attachment: Option<ChatAttachment>,
 ) -> Result<(), String> {
-    let g = state.session.lock().map_err(|_| "Lock error")?;
+    if let Some(ref att) = attachment {
+        if att.data_b64.len() > rc_protocol::MAX_CONTROL_FRAME_BYTES - 65536 {
+            return Err("Файл превышает допустимый размер".into());
+        }
+    }
+    let g = state.session.lock().unwrap_or_else(|e| e.into_inner());
     let s = g.as_ref().ok_or("Не подключено к комнате")?;
     s.cmd_tx
         .send(NetCommand::SendChat {
@@ -460,33 +487,84 @@ fn cmd_save_attachment(
         .unwrap_or("file.bin");
     let cleaned: String = base_name
         .chars()
-        .filter(|c| !c.is_control() && !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
-        .take(120)
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '/' | '\\'
+                        | ':'
+                        | '*'
+                        | '?'
+                        | '"'
+                        | '<'
+                        | '>'
+                        | '|'
+                        | '\u{061C}'
+                        | '\u{200E}'
+                        | '\u{200F}'
+                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{FEFF}'
+                )
+        })
         .collect();
-    let trimmed = cleaned.trim_matches(|c| c == '.' || c == ' ');
-    let stem_upper = std::path::Path::new(trimmed)
-        .file_stem()
-        .and_then(|s| s.to_str())
+    let trimmed_raw = cleaned.trim_matches(|c| c == '.' || c == ' ');
+    let trimmed: String = if trimmed_raw.chars().count() > 120 {
+        let p = std::path::Path::new(trimmed_raw);
+        let stem: String = p
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("file")
+            .chars()
+            .take(100)
+            .collect();
+        match p.extension().and_then(|e| e.to_str()) {
+            Some(ext) if !ext.is_empty() => {
+                let ext_cut: String = ext.chars().take(16).collect();
+                format!("{stem}.{ext_cut}")
+            }
+            _ => stem,
+        }
+    } else {
+        trimmed_raw.to_string()
+    };
+    let first_seg_upper = trimmed
+        .split('.')
+        .next()
         .unwrap_or("")
+        .trim_end()
         .to_ascii_uppercase();
     let is_reserved = matches!(
-        stem_upper.as_str(),
-        "CON" | "PRN" | "AUX" | "NUL"
+        first_seg_upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
             | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
             | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
     );
     let safe_name = if trimmed.is_empty() || trimmed == "." || trimmed == ".." || is_reserved {
         "file.bin".to_string()
     } else {
-        trimmed.to_string()
+        trimmed
     };
 
     let dir = app
         .path()
         .download_dir()
-        .unwrap_or_else(|_| std::env::temp_dir())
+        .map_err(|_| "Не удалось определить папку Загрузки".to_string())?
         .join("Cordex_Files");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+
+    let meta = std::fs::symlink_metadata(&dir).map_err(|e| e.to_string())?;
+    if meta.file_type().is_symlink() {
+        return Err("Папка сохранения не может быть символической ссылкой".into());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // Reject NTFS junctions / reparse points
+        if (meta.file_attributes() & 0x0400) != 0 {
+            return Err("Папка сохранения не может быть точкой повторной обработки".into());
+        }
+    }
 
     use std::io::Write;
     for attempt in 0u32..1000 {
@@ -506,6 +584,14 @@ fn cmd_save_attachment(
         {
             Ok(mut f) => {
                 f.write_all(&raw).map_err(|e| e.to_string())?;
+                drop(f);
+                // Mark downloaded P2P attachments with Windows Mark-of-the-Web (ZoneId=3)
+                #[cfg(windows)]
+                {
+                    let mut motw = dest.as_os_str().to_os_string();
+                    motw.push(":Zone.Identifier");
+                    let _ = std::fs::write(motw, b"[ZoneTransfer]\r\nZoneId=3\r\n");
+                }
                 return Ok(dest.to_string_lossy().into_owned());
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -577,13 +663,14 @@ async fn cmd_start_screen_share(
         .map_err(|_| "Lock error")?;
 
     // Extract session params and detach old streamer outside the lock
-    let (sid, my_id, tx_net, prev_streamer) = {
-        let mut g = state.session.lock().map_err(|_| "Lock error")?;
+    let (sid, my_id, tx_net, local_preview_flag, prev_streamer) = {
+        let mut g = state.session.lock().unwrap_or_else(|e| e.into_inner());
         let s = g.as_mut().ok_or("Не подключено к комнате")?;
         (
             s.session_id,
             s.my_peer_id.clone(),
             s.cmd_tx.clone(),
+            s.local_preview.clone(),
             s.streamer.take(),
         )
     };
@@ -604,56 +691,65 @@ async fn cmd_start_screen_share(
     let app_local = app.clone();
     let tx_frame = tx_net.clone();
     let my_id_cb = my_id.clone();
+    let local_preview_cb = local_preview_flag.clone();
 
     let streamer = ScreenStreamer::start(caps, cfg, my_id, move |header, data| {
         let _ = tx_frame.send(NetCommand::SendVideoFrame {
             header,
             data: data.clone(),
         });
-        let _ = app_local.emit(
-            "cordex://video-frame",
-            VideoFramePayload {
-                sender_id: my_id_cb.clone(),
-                frame_id: header.frame_id,
-                timestamp_us: header.timestamp_us,
-                is_keyframe: header.is_keyframe,
-                data_b64: B64.encode(&data),
-            },
-        );
+        // Skip base64 + IPC overhead completely when local preview is closed
+        if local_preview_cb.load(Ordering::Relaxed) {
+            let _ = app_local.emit(
+                "cordex://video-frame",
+                VideoFramePayload {
+                    sender_id: my_id_cb.clone(),
+                    frame_id: header.frame_id,
+                    timestamp_us: header.timestamp_us,
+                    is_keyframe: header.is_keyframe,
+                    data_b64: B64.encode(&data),
+                },
+            );
+        }
     })
     .map_err(|e| format!("{e:#}"))?;
 
     let meta = streamer.meta();
-    let mut g = state.session.lock().map_err(|_| "Lock error")?;
-    let Some(s) = g.as_mut().filter(|s| s.session_id == sid) else {
-        streamer.stop();
-        return Err("Сессия была закрыта".into());
+    let old_streamer = {
+        let mut g = state.session.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(s) = g.as_mut().filter(|s| s.session_id == sid) else {
+            drop(g);
+            streamer.stop();
+            return Err("Сессия была закрыта".into());
+        };
+        s.is_streaming = true;
+        s.local_preview.store(true, Ordering::Relaxed);
+        let _ = s.cmd_tx.send(NetCommand::AnnounceStream(Some(meta.clone())));
+        let _ = s.cmd_tx.send(NetCommand::UpdateSelfState {
+            in_voice: s.in_voice,
+            muted: s.audio_settings.muted,
+            deafened: s.audio_settings.deafened,
+            speaking: false,
+            streaming: true,
+            priority: if s.audio_settings.priority_speaker { 1 } else { 0 },
+        });
+        let old = s.streamer.replace(streamer);
+        s.sync_viewer_count();
+        old
     };
-    s.is_streaming = true;
-    s.local_preview = true;
-    let _ = s.cmd_tx.send(NetCommand::AnnounceStream(Some(meta.clone())));
-    let _ = s.cmd_tx.send(NetCommand::UpdateSelfState {
-        in_voice: s.in_voice,
-        muted: s.audio_settings.muted,
-        deafened: s.audio_settings.deafened,
-        speaking: false,
-        streaming: true,
-        priority: if s.audio_settings.priority_speaker { 1 } else { 0 },
-    });
-    if let Some(old) = s.streamer.replace(streamer) {
+    if let Some(old) = old_streamer {
         old.stop();
     }
-    s.sync_viewer_count();
     Ok(meta)
 }
 
 #[tauri::command]
 fn cmd_stop_screen_share(state: State<'_, AppState>) -> Result<(), String> {
     let prev = {
-        let mut g = state.session.lock().map_err(|_| "Lock error")?;
+        let mut g = state.session.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(s) = g.as_mut() {
             s.is_streaming = false;
-            s.local_preview = false;
+            s.local_preview.store(false, Ordering::Relaxed);
             let _ = s.cmd_tx.send(NetCommand::AnnounceStream(None));
             let _ = s.cmd_tx.send(NetCommand::UpdateSelfState {
                 in_voice: s.in_voice,
@@ -680,10 +776,10 @@ fn cmd_watch_stream(
     streamer_id: String,
     watch: bool,
 ) -> Result<(), String> {
-    let mut g = state.session.lock().map_err(|_| "Lock error")?;
+    let mut g = state.session.lock().unwrap_or_else(|e| e.into_inner());
     let s = g.as_mut().ok_or("Не подключено к комнате")?;
     if streamer_id == s.my_peer_id {
-        s.local_preview = watch;
+        s.local_preview.store(watch, Ordering::Relaxed);
         s.sync_viewer_count();
         return Ok(());
     }
@@ -737,10 +833,12 @@ pub fn run() {
         ])
         .on_window_event(move |_win, event| {
             if let tauri::WindowEvent::CloseRequested { .. } = event {
-                if let Ok(mut g) = session_for_close.lock() {
-                    if let Some(mut s) = g.take() {
-                        s.shutdown();
-                    }
+                let prev = session_for_close
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
+                if let Some(mut s) = prev {
+                    s.shutdown();
                 }
             }
         })

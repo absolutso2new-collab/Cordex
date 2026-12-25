@@ -102,9 +102,12 @@ pub fn list_audio_devices() -> Vec<AudioDeviceInfo> {
     list
 }
 
-/// Continuous C1 soft limiter starting at knee = 0.95 (no step discontinuity).
+/// Continuous C1 soft limiter starting at knee = 0.95 (NaN/Inf safe).
 #[inline]
 fn soft_limit(s: f32) -> f32 {
+    if !s.is_finite() {
+        return if s.is_nan() { 0.0 } else { s.signum() };
+    }
     let a = s.abs();
     if a <= 0.95 {
         s
@@ -144,6 +147,7 @@ struct MixerState {
     peers: HashMap<(u32, u8), PeerAudioStream>,
     peer_volumes: HashMap<u32, f32>,
     loopback_queue: VecDeque<f32>,
+    duck_gain: f32,
     last_gc: Instant,
 }
 
@@ -153,6 +157,7 @@ impl MixerState {
             peers: HashMap::new(),
             peer_volumes: HashMap::new(),
             loopback_queue: VecDeque::with_capacity(VOICE_SAMPLE_RATE as usize / 4),
+            duck_gain: 1.0,
             last_gc: Instant::now(),
         }
     }
@@ -172,6 +177,9 @@ impl MixerState {
             .get(&hdr.sender_short)
             .copied()
             .unwrap_or(1.0);
+        if !self.peers.contains_key(&key) && self.peers.len() >= 64 {
+            return;
+        }
         let entry = match self.peers.entry(key) {
             std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
             std::collections::hash_map::Entry::Vacant(v) => {
@@ -183,12 +191,8 @@ impl MixerState {
             }
         };
         entry.volume = vol;
-        entry.is_priority = (hdr.flags & 1) != 0;
-        if entry.is_priority {
-            entry.last_priority_at = Some(now);
-        }
 
-        // Sequence check: allow resync after >2s silence/hot-swap, ignore duplicates
+        // Sequence check BEFORE updating priority/timestamps (prevents replay/stale mutation)
         if let Some(prev) = entry.last_seq {
             let stale = now.duration_since(entry.last_packet_at) > Duration::from_secs(2);
             if !stale {
@@ -198,11 +202,21 @@ impl MixerState {
                 }
                 if delta == 2 {
                     let mut plc = [0f32; OPUS_FRAME];
-                    if let Ok(samples) = entry.decoder.decode_float(&[], &mut plc, false) {
+                    // Use Opus in-band FEC when payload is available, fallback to blind PLC
+                    let fec_res = if !payload.is_empty() {
+                        entry.decoder.decode_float(payload, &mut plc, true)
+                    } else {
+                        entry.decoder.decode_float(&[], &mut plc, false)
+                    };
+                    if let Ok(samples) = fec_res {
                         entry.pcm_queue.extend(&plc[..samples]);
                     }
                 }
             }
+        }
+        entry.is_priority = (hdr.flags & 1) != 0;
+        if entry.is_priority {
+            entry.last_priority_at = Some(now);
         }
         entry.last_packet_at = now;
         entry.last_seq = Some(hdr.seq);
@@ -236,21 +250,20 @@ impl MixerState {
         let now = Instant::now();
         let priority_active = self.peers.values().any(|p| {
             p.is_priority
-                && !p.pcm_queue.is_empty()
                 && p.last_priority_at
                     .map(|t| now.duration_since(t).as_millis() < 280)
                     .unwrap_or(false)
         });
+        let target_duck = if priority_active { 0.25 } else { 1.0 };
+        let alpha = if target_duck < self.duck_gain { 0.25 } else { 0.08 };
+        self.duck_gain += (target_duck - self.duck_gain) * alpha;
+        let current_duck = self.duck_gain;
 
         for p in self.peers.values_mut() {
             if p.pcm_queue.is_empty() {
                 continue;
             }
-            let duck = if priority_active && !p.is_priority {
-                0.25
-            } else {
-                1.0
-            };
+            let duck = if p.is_priority { 1.0 } else { current_duck };
             let gain = p.volume * duck * master_gain;
             for sample in out_48k.iter_mut() {
                 if let Some(v) = p.pcm_queue.pop_front() {
@@ -631,17 +644,23 @@ impl VoiceEngine {
         let mut scratch_48k = vec![0f32; 4096];
         let mut phase: f64 = 0.0;
         let mut prev_sample: f32 = 0.0;
+        let mut curr_sample: f32 = 0.0;
         let step = VOICE_SAMPLE_RATE as f64 / out_rate as f64;
+        let (mut cached_deafened, mut cached_gain) = settings
+            .lock()
+            .map(|s| (s.deafened, s.output_gain))
+            .unwrap_or((false, 1.0));
 
         let mut render_mono = move |frames: usize, out_mono: &mut Vec<f32>| {
             out_mono.clear();
             if frames == 0 {
                 return;
             }
-            let (deafened, gain) = settings
-                .try_lock()
-                .map(|s| (s.deafened, s.output_gain))
-                .unwrap_or((false, 1.0));
+            if let Ok(s) = settings.try_lock() {
+                cached_deafened = s.deafened;
+                cached_gain = s.output_gain;
+            }
+            let (deafened, gain) = (cached_deafened, cached_gain);
 
             if out_rate == VOICE_SAMPLE_RATE {
                 if scratch_48k.len() < frames {
@@ -654,32 +673,41 @@ impl VoiceEngine {
                 }
                 out_mono.extend_from_slice(&scratch_48k[..frames]);
             } else {
-                let needed = ((phase + frames as f64 * step).floor() as usize).max(1);
-                if scratch_48k.len() < needed {
-                    scratch_48k.resize(needed, 0.0);
-                }
-                if let Ok(mut m) = mixer.try_lock() {
-                    m.mix_frame(&mut scratch_48k[..needed], deafened, gain);
-                } else {
-                    scratch_48k[..needed].fill(0.0);
+                // Exact 2-sample lookahead phase-continuous linear resampler (safe for 44.1/96/192 kHz)
+                let needed = (phase + frames as f64 * step).floor() as usize;
+                if needed > 0 {
+                    if scratch_48k.len() < needed {
+                        scratch_48k.resize(needed, 0.0);
+                    }
+                    if let Ok(mut m) = mixer.try_lock() {
+                        m.mix_frame(&mut scratch_48k[..needed], deafened, gain);
+                    } else {
+                        scratch_48k[..needed].fill(0.0);
+                    }
                 }
                 for _ in 0..frames {
                     let idx = phase.floor() as usize;
                     let frac = (phase - idx as f64) as f32;
-                    let s0 = if idx == 0 {
-                        prev_sample
+                    let (s0, s1) = if idx == 0 {
+                        (prev_sample, curr_sample)
+                    } else if idx == 1 {
+                        (curr_sample, scratch_48k[0])
                     } else {
-                        scratch_48k[(idx - 1).min(needed - 1)]
+                        let hi = (idx - 1).min(needed.saturating_sub(1));
+                        let lo = hi.saturating_sub(1);
+                        (scratch_48k[lo], scratch_48k[hi])
                     };
-                    let s1 = scratch_48k[idx.min(needed - 1)];
                     out_mono.push(s0 * (1.0 - frac) + s1 * frac);
                     phase += step;
                 }
-                prev_sample = scratch_48k[needed - 1];
-                phase -= needed as f64;
-                if phase < 0.0 {
-                    phase = 0.0;
+                if needed == 1 {
+                    prev_sample = curr_sample;
+                    curr_sample = scratch_48k[0];
+                } else if needed >= 2 {
+                    prev_sample = scratch_48k[needed - 2];
+                    curr_sample = scratch_48k[needed - 1];
                 }
+                phase -= needed as f64;
             }
         };
 

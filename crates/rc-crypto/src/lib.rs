@@ -5,9 +5,11 @@ use chacha20poly1305::{
     aead::{Aead, KeyInit, Payload},
     XChaCha20Poly1305, XNonce,
 };
+use rand::rngs::OsRng;
 use rand::RngCore;
+use subtle::ConstantTimeEq;
 use thiserror::Error;
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 #[derive(Debug, Error)]
 pub enum CryptoError {
@@ -30,9 +32,9 @@ pub struct RoomKey {
 
 impl RoomKey {
     pub fn generate() -> Self {
-        let mut raw = [0u8; 32];
-        rand::thread_rng().fill_bytes(&mut raw);
-        Self::from_bytes(raw)
+        let mut raw = Zeroizing::new([0u8; 32]);
+        OsRng.fill_bytes(&mut *raw);
+        Self::from_bytes(*raw)
     }
 
     pub fn from_bytes(raw: [u8; 32]) -> Self {
@@ -54,7 +56,7 @@ impl RoomKey {
 
     pub fn seal_aad(&self, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, CryptoError> {
         let mut nonce_bytes = [0u8; 24];
-        rand::thread_rng().fill_bytes(&mut nonce_bytes);
+        OsRng.fill_bytes(&mut nonce_bytes);
         let cipher = self.cipher();
         let ct = cipher
             .encrypt(
@@ -98,20 +100,23 @@ impl RoomKey {
     }
 
     pub fn from_base64(s: &str) -> Result<Self, CryptoError> {
-        let raw = URL_SAFE_NO_PAD
-            .decode(s.trim())
-            .map_err(|_| CryptoError::InvalidKey)?;
-        let arr: [u8; 32] = raw.try_into().map_err(|_| CryptoError::InvalidKey)?;
-        Ok(Self::from_bytes(arr))
+        let raw = Zeroizing::new(
+            URL_SAFE_NO_PAD
+                .decode(s.trim())
+                .map_err(|_| CryptoError::InvalidKey)?,
+        );
+        let arr: Zeroizing<[u8; 32]> = Zeroizing::new(
+            raw.as_slice()
+                .try_into()
+                .map_err(|_| CryptoError::InvalidKey)?,
+        );
+        Ok(Self::from_bytes(*arr))
     }
 }
 
+/// Cryptographic constant-time comparison of 32-byte digests via `subtle`.
 pub fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
-    let mut diff = 0u8;
-    for i in 0..32 {
-        diff |= std::hint::black_box(a[i] ^ b[i]);
-    }
-    std::hint::black_box(diff) == 0
+    bool::from(a.ct_eq(b))
 }
 
 #[cfg(test)]

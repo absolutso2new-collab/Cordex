@@ -31,11 +31,11 @@
   --danger-border: rgba(229, 72, 77, 0.42);
   --danger-ink: #fca5a5;
   --av-0: #435ad4;
-  --av-1: #23a55a;
-  --av-2: #d97706;
-  --av-3: #db2777;
-  --av-4: #0891b2;
-  --av-5: #7c3aed;
+  --av-1: #15803d;
+  --av-2: #b45309;
+  --av-3: #be185d;
+  --av-4: #0e7490;
+  --av-5: #6d28d9;
   --radius: 8px;
   --radius-sm: 6px;
   --font-ui: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
@@ -100,6 +100,8 @@ select {
   align-items: center;
   padding: 12px 0;
   gap: 8px;
+  overflow-y: auto;
+  overflow-x: hidden;
 }
 
 .rail-btn {
@@ -444,11 +446,17 @@ select {
 .channel-header-title {
   font-weight: 600;
   font-size: 14px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .channel-header-sub {
   font-size: 12px;
   color: var(--text-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .channel-header-right {
@@ -592,8 +600,10 @@ select {
   background: var(--surface);
 }
 
-.msg-row:hover .msg-hover-actions {
+.msg-row:hover .msg-hover-actions,
+.msg-row:focus-within .msg-hover-actions {
   opacity: 1;
+  pointer-events: auto;
 }
 
 .msg-hover-actions {
@@ -607,6 +617,7 @@ select {
   background: var(--sidebar);
   border: 1px solid var(--border-strong);
   opacity: 0;
+  pointer-events: none;
   transition: opacity 0.12s ease;
 }
 
@@ -657,7 +668,7 @@ select {
 
 /* Attachments in chat */
 .msg-image {
-  max-width: 420px;
+  max-width: min(420px, 100%);
   max-height: 300px;
   border-radius: var(--radius);
   border: 1px solid var(--border);
@@ -673,7 +684,7 @@ select {
   gap: 12px;
   padding: 12px;
   margin-top: 4px;
-  max-width: 380px;
+  max-width: min(380px, 100%);
   border-radius: var(--radius);
   background: var(--sidebar);
   color: var(--text);
@@ -711,7 +722,7 @@ select {
   background: var(--sidebar);
   color: var(--text);
   border: 1px solid var(--border-strong);
-  width: 280px;
+  width: min(280px, 100%);
 }
 
 .voice-play-btn {
@@ -989,6 +1000,10 @@ select {
 .profile-name {
   font-size: 15px;
   font-weight: 600;
+  max-width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .profile-sub {

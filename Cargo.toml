@@ -11,7 +11,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.2.0"
+version = "1.2.1"
 edition = "2021"
 
 [workspace.dependencies]
@@ -34,6 +34,7 @@ bytes = "1"
 rand = "0.8"
 zeroize = { version = "1.8", features = ["derive"] }
 chacha20poly1305 = "0.10"
+subtle = "2"
 blake3 = "1.8"
 iroh = "1.7.0"
 mdns-sd = "0.23.1"

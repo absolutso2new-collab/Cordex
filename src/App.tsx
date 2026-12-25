@@ -82,6 +82,7 @@ function formatBytes(n: number): string {
 }
 
 function fileToBase64(file: Blob): Promise<string> {
+  if (file.size === 0) return Promise.resolve("");
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => {
@@ -90,8 +91,39 @@ function fileToBase64(file: Blob): Promise<string> {
       resolve(idx >= 0 ? res.slice(idx + 1) : res);
     };
     reader.onerror = () => reject(new Error("Не удалось прочитать файл"));
+    reader.onabort = () => reject(new Error("Чтение файла прервано"));
     reader.readAsDataURL(file);
   });
+}
+
+function inferImageMime(file: File): string {
+  const raw = (file.type || "").split(";")[0].trim().toLowerCase();
+  if (raw) return raw;
+  const ext = file.name.split(".").pop()?.toLowerCase() || "";
+  if (ext === "png") return "image/png";
+  if (ext === "jpg" || ext === "jpeg") return "image/jpeg";
+  if (ext === "webp") return "image/webp";
+  if (ext === "gif") return "image/gif";
+  if (ext === "avif") return "image/avif";
+  return "application/octet-stream";
+}
+
+function capMessageAttachments(list: ChatMessage[]): ChatMessage[] {
+  const MAX_MEM_B64 = 24 * 1024 * 1024;
+  let total = 0;
+  for (const m of list) {
+    if (m.attachment) total += m.attachment.data_b64.length;
+  }
+  if (total <= MAX_MEM_B64) return list;
+  const out = list.slice();
+  for (let i = 0; i < out.length && total > MAX_MEM_B64; i++) {
+    const att = out[i].attachment;
+    if (att) {
+      total -= att.data_b64.length;
+      out[i] = { ...out[i], attachment: null };
+    }
+  }
+  return out;
 }
 
 export default function App() {
@@ -112,6 +144,7 @@ export default function App() {
     }
   });
   const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
@@ -145,6 +178,7 @@ export default function App() {
   const [activeDmPeerId, setActiveDmPeerId] = useState<string | null>(null);
   const activeDmPeerIdRef = useRef<string | null>(null);
   const [unreadDms, setUnreadDms] = useState<Record<string, number>>({});
+  const [unreadPublic, setUnreadPublic] = useState(0);
   const [profileOpen, setProfileOpen] = useState(false);
   const [roomModalOpen, setRoomModalOpen] = useState(false);
 
@@ -152,6 +186,7 @@ export default function App() {
   const [watchingId, setWatchingId] = useState<string | null>(null);
   const [isStreaming, setIsStreaming] = useState(false);
   const [startingShare, setStartingShare] = useState(false);
+  const startingShareRef = useRef(false);
   const [shareModal, setShareModal] = useState(false);
   const [shareRes, setShareRes] = useState<"1080p" | "1440p" | "4k">("1080p");
   const [shareFps, setShareFps] = useState<30 | 60>(60);
@@ -205,6 +240,8 @@ export default function App() {
     activeDmPeerIdRef.current = id;
     setActiveDmPeerId(id);
     setReplySynced(null);
+    attachReqIdRef.current++;
+    setPendingAttachment(null);
     if (id) {
       setUnreadDms((prev) => {
         if (!prev[id]) return prev;
@@ -212,6 +249,8 @@ export default function App() {
         delete copy[id];
         return copy;
       });
+    } else {
+      setUnreadPublic(0);
     }
   };
 
@@ -220,11 +259,18 @@ export default function App() {
     attachReqIdRef.current++;
     dragCounterRef.current = 0;
     voiceBusyRef.current = false;
+    startingShareRef.current = false;
+    if (copiedTimerRef.current) {
+      window.clearTimeout(copiedTimerRef.current);
+      copiedTimerRef.current = null;
+    }
     roomRef.current = null;
     activeDmPeerIdRef.current = null;
     setRoom(null);
     setPeers([]);
     setMessages([]);
+    setChatInput("");
+    setCopied(false);
     setReplySynced(null);
     setPendingAttachment(null);
     setLightboxSrc(null);
@@ -241,6 +287,7 @@ export default function App() {
     setProfileOpen(false);
     setSelectedPeer(null);
     setPeerVolumes({});
+    setUnreadPublic(0);
     setMicLevel(0);
   };
 
@@ -302,6 +349,12 @@ export default function App() {
             setReplySynced(null);
           }
           setSelectedPeer((cur) => (cur === e.payload ? null : cur));
+          setPeerVolumes((prev) => {
+            if (!(e.payload in prev)) return prev;
+            const copy = { ...prev };
+            delete copy[e.payload];
+            return copy;
+          });
           setUnreadDms((prev) => {
             if (!prev[e.payload]) return prev;
             const copy = { ...prev };
@@ -310,7 +363,7 @@ export default function App() {
           });
         }),
         listen<ChatMessage>("cordex://chat", (e) => {
-          setMessages((prev) => [...prev.slice(-199), e.payload]);
+          setMessages((prev) => capMessageAttachments([...prev.slice(-199), e.payload]));
           const myId = roomRef.current?.my_peer_id;
           if (
             myId &&
@@ -322,6 +375,13 @@ export default function App() {
               ...prev,
               [e.payload.sender_id]: (prev[e.payload.sender_id] || 0) + 1,
             }));
+          } else if (
+            myId &&
+            e.payload.target_peer_id === null &&
+            e.payload.sender_id !== myId &&
+            activeDmPeerIdRef.current !== null
+          ) {
+            setUnreadPublic((c) => c + 1);
           }
         }),
         listen<{ peer_id: string; meta: StreamMeta | null }>("cordex://stream-announced", (e) => {
@@ -333,6 +393,9 @@ export default function App() {
           });
           if (!e.payload.meta) {
             setWatchingId((cur) => (cur === e.payload.peer_id ? null : cur));
+            if (e.payload.peer_id === roomRef.current?.my_peer_id) {
+              setIsStreaming(false);
+            }
           }
         }),
         listen<{ speaking: boolean; level: number }>("cordex://mic-telemetry", (e) => {
@@ -360,10 +423,25 @@ export default function App() {
     };
   }, []);
 
-  const lastMessageId = messages.length > 0 ? messages[messages.length - 1].id : 0;
+  const lastVisibleMessageId = (() => {
+    if (!room) return 0;
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m = messages[i];
+      if (!activeDmPeerId) {
+        if (m.target_peer_id === null) return m.id;
+      } else if (
+        (m.sender_id === room.my_peer_id && m.target_peer_id === activeDmPeerId) ||
+        (m.sender_id === activeDmPeerId && m.target_peer_id === room.my_peer_id)
+      ) {
+        return m.id;
+      }
+    }
+    return 0;
+  })();
+
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [lastMessageId]);
+  }, [lastVisibleMessageId, activeDmPeerId]);
 
   // Global Ctrl+V paste for screenshots/files when inside a room
   useEffect(() => {
@@ -373,16 +451,22 @@ export default function App() {
       const target = e.target as HTMLElement | null;
       if (target && target.classList.contains("composer-input")) return;
       const items = e.clipboardData?.items;
-      if (!items) return;
-      for (let i = 0; i < items.length; i++) {
-        if (items[i].kind === "file") {
-          const f = items[i].getAsFile();
-          if (f) {
-            e.preventDefault();
-            attachFileBlob(f);
-            return;
+      if (items) {
+        for (let i = 0; i < items.length; i++) {
+          if (items[i].kind === "file") {
+            const f = items[i].getAsFile();
+            if (f) {
+              e.preventDefault();
+              attachFileBlob(f);
+              return;
+            }
           }
         }
+      }
+      const fallbackFile = e.clipboardData?.files?.[0];
+      if (fallbackFile) {
+        e.preventDefault();
+        attachFileBlob(fallbackFile);
       }
     };
     window.addEventListener("paste", onGlobalPaste);
@@ -393,10 +477,10 @@ export default function App() {
     if (!shareModal && !settingsOpen && !lightboxSrc && !roomModalOpen) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
-        setShareModal(false);
+        if (!startingShareRef.current) setShareModal(false);
         setSettingsOpen(false);
         setLightboxSrc(null);
-        setRoomModalOpen(false);
+        if (!busyRef.current) setRoomModalOpen(false);
       }
     };
     window.addEventListener("keydown", onKey);
@@ -435,10 +519,16 @@ export default function App() {
       if (e.code === "Backquote") setPtt(false);
     };
     const onMouseDown = (e: MouseEvent) => {
-      if (e.button === 3) setPtt(true);
+      if (e.button === 3) {
+        e.preventDefault();
+        setPtt(true);
+      }
     };
     const onMouseUp = (e: MouseEvent) => {
-      if (e.button === 3) setPtt(false);
+      if (e.button === 3) {
+        e.preventDefault();
+        setPtt(false);
+      }
     };
     const onBlur = () => setPtt(false);
 
@@ -458,7 +548,8 @@ export default function App() {
   }, [audio.ptt_mode, room, inVoice]);
 
   const joinByCodeDirect = async (code: string) => {
-    if (busy || !code.trim()) return;
+    if (busyRef.current || !code.trim()) return;
+    busyRef.current = true;
     setError(null);
     setBusy(true);
     const nick = nickname.trim() || "Guest";
@@ -478,16 +569,18 @@ export default function App() {
     } catch (e) {
       setError(String(e));
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   };
 
   const handleEnterRoom = async () => {
-    if (busy || (mode === "join" && !joinCode.trim())) return;
+    if (busyRef.current || (mode === "join" && !joinCode.trim())) return;
     if (mode === "join") {
       await joinByCodeDirect(joinCode);
       return;
     }
+    busyRef.current = true;
     setError(null);
     setBusy(true);
     const nick = nickname.trim() || "Guest";
@@ -503,15 +596,16 @@ export default function App() {
       setRoom(snap);
       setPeers(snap.peers);
       setMessages(snap.messages);
-      saveRecentRoom(snap.room_name, snap.invite_code);
     } catch (e) {
       setError(String(e));
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   };
 
   const handleLeave = async () => {
+    if (busyRef.current) return;
     await invoke("cmd_leave_room").catch(() => {});
     resetRoomState();
     setError(null);
@@ -551,11 +645,12 @@ export default function App() {
     try {
       const b64 = await fileToBase64(file);
       if (reqId !== attachReqIdRef.current || !roomRef.current) return;
-      const isImg = ALLOWED_IMAGE_MIMES.has(file.type);
+      const mime = inferImageMime(file);
+      const isImg = ALLOWED_IMAGE_MIMES.has(mime);
       setPendingAttachment({
         kind: isImg ? "Image" : "File",
         name: file.name || (isImg ? "screenshot.png" : "file.bin"),
-        mime: file.type || "application/octet-stream",
+        mime,
         size: file.size,
         data_b64: b64,
         duration_ms: null,
@@ -568,17 +663,23 @@ export default function App() {
 
   const handlePaste = async (e: React.ClipboardEvent) => {
     const items = e.clipboardData?.items;
-    if (!items) return;
-    for (let i = 0; i < items.length; i++) {
-      const it = items[i];
-      if (it.kind === "file") {
-        const f = it.getAsFile();
-        if (f) {
-          e.preventDefault();
-          await attachFileBlob(f);
-          return;
+    if (items) {
+      for (let i = 0; i < items.length; i++) {
+        const it = items[i];
+        if (it.kind === "file") {
+          const f = it.getAsFile();
+          if (f) {
+            e.preventDefault();
+            await attachFileBlob(f);
+            return;
+          }
         }
       }
+    }
+    const fallbackFile = e.clipboardData?.files?.[0];
+    if (fallbackFile) {
+      e.preventDefault();
+      await attachFileBlob(fallbackFile);
     }
   };
 
@@ -619,10 +720,27 @@ export default function App() {
         : new MediaRecorder(stream);
       const actualMime = mr.mimeType || mime || "audio/webm";
       const startRoomCode = roomRef.current.invite_code;
+      const startTargetPeerId = activeDmPeerIdRef.current;
+      const startReplyId = replyToRef.current?.id ?? null;
       recChunksRef.current = [];
       recStartRef.current = Date.now();
+      mr.onerror = () => {
+        stopRecordingStream();
+        setError("Ошибка записи голосового сообщения");
+      };
+      let recBytes = 0;
       mr.ondataavailable = (ev) => {
-        if (ev.data.size > 0) recChunksRef.current.push(ev.data);
+        if (ev.data.size > 0) {
+          recBytes += ev.data.size;
+          recChunksRef.current.push(ev.data);
+          if (recBytes > MAX_UPLOAD_BYTES && mr.state !== "inactive") {
+            try {
+              mr.stop();
+            } catch {
+              // ignore
+            }
+          }
+        }
       };
       mr.onstop = async () => {
         const durationMs = Math.max(300, Date.now() - recStartRef.current);
@@ -639,8 +757,8 @@ export default function App() {
           if (roomRef.current?.invite_code !== startRoomCode) return;
           await invoke("cmd_send_chat", {
             text: "",
-            targetPeerId: activeDmPeerIdRef.current,
-            replyTo: replyToRef.current?.id ?? null,
+            targetPeerId: startTargetPeerId,
+            replyTo: startReplyId,
             attachment: {
               kind: "Voice",
               name: "voice.webm",
@@ -650,7 +768,9 @@ export default function App() {
               duration_ms: durationMs,
             },
           });
-          setReplySynced(null);
+          if (replyToRef.current?.id === startReplyId) {
+            setReplySynced(null);
+          }
         } catch (err) {
           setError(String(err));
         }
@@ -672,7 +792,9 @@ export default function App() {
   const handleSendChat = async () => {
     const text = chatInput.trim();
     const att = pendingAttachment;
-    if (!text && !att) return;
+    if ((!text && !att) || !roomRef.current) return;
+    const startRoomCode = roomRef.current.invite_code;
+    const startDm = activeDmPeerIdRef.current;
     setChatInput("");
     setPendingAttachment(null);
     const prevReply = replyToRef.current;
@@ -681,14 +803,19 @@ export default function App() {
     try {
       await invoke("cmd_send_chat", {
         text,
-        targetPeerId: activeDmPeerId,
+        targetPeerId: startDm,
         replyTo: replyId,
         attachment: att,
       });
     } catch (e) {
-      setChatInput((cur) => cur || text);
-      setPendingAttachment((cur) => cur ?? att);
-      setReplySynced(prevReply);
+      if (
+        roomRef.current?.invite_code === startRoomCode &&
+        activeDmPeerIdRef.current === startDm
+      ) {
+        setChatInput((cur) => cur || text);
+        setPendingAttachment((cur) => cur ?? att);
+        if (!replyToRef.current) setReplySynced(prevReply);
+      }
       setError(String(e));
     }
   };
@@ -725,7 +852,9 @@ export default function App() {
   };
 
   const startShare = async () => {
-    if (startingShare || !roomRef.current) return;
+    if (startingShareRef.current || !roomRef.current) return;
+    startingShareRef.current = true;
+    const startRoomCode = roomRef.current.invite_code;
     setError(null);
     setStartingShare(true);
     const dims =
@@ -744,7 +873,7 @@ export default function App() {
         },
       });
       const activeRoom = roomRef.current;
-      if (!activeRoom) return;
+      if (!activeRoom || activeRoom.invite_code !== startRoomCode) return;
       setIsStreaming(true);
       setShareModal(false);
       setStreams((prev) => ({ ...prev, [activeRoom.my_peer_id]: meta }));
@@ -752,6 +881,7 @@ export default function App() {
     } catch (e) {
       setError(String(e));
     } finally {
+      startingShareRef.current = false;
       setStartingShare(false);
     }
   };
@@ -771,13 +901,16 @@ export default function App() {
   };
 
   const toggleWatch = async (streamerId: string, watch: boolean) => {
+    const startRoomCode = roomRef.current?.invite_code;
+    if (!startRoomCode) return;
     if (watch && watchingId && watchingId !== streamerId) {
       await invoke("cmd_watch_stream", { streamerId: watchingId, watch: false }).catch(
         () => {}
       );
     }
     await invoke("cmd_watch_stream", { streamerId, watch }).catch(() => {});
-    setWatchingId(watch ? streamerId : null);
+    if (roomRef.current?.invite_code !== startRoomCode) return;
+    setWatchingId((cur) => (watch ? streamerId : cur === streamerId ? null : cur));
   };
 
   const activeWatchMeta = watchingId ? streams[watchingId] : null;
@@ -833,6 +966,7 @@ export default function App() {
               <button
                 key={r.code}
                 className="rail-btn"
+                disabled={busy}
                 title={`Подключиться: ${r.name}`}
                 onClick={() => joinByCodeDirect(r.code)}
               >
@@ -984,6 +1118,7 @@ export default function App() {
                   >
                     <Hash size={15} />
                     <span>общий</span>
+                    {unreadPublic > 0 && <span className="live-tag">{unreadPublic}</span>}
                   </button>
                 </div>
 
@@ -1260,7 +1395,7 @@ export default function App() {
                     visibleMessages.map((m) => {
                       const replied =
                         m.reply_to !== null
-                          ? messages.find((x) => x.id === m.reply_to)
+                          ? visibleMessages.find((x) => x.id === m.reply_to)
                           : null;
                       const showImage = isSafeImage(m.attachment);
                       return (
@@ -1468,6 +1603,7 @@ export default function App() {
             {/* 4. Right Panel: Telegram-style Profile & Media History OR Members List */}
             {profileOpen ? (
               <ProfileMediaDrawer
+                key={activeDmPeerId ?? "public"}
                 title={activeDmPeer ? activeDmPeer.nickname : room.room_name}
                 subtitle={
                   activeDmPeer
@@ -1835,7 +1971,7 @@ export default function App() {
           )}
           <span>{audio.noise_suppression ? "RNNoise ON" : "RNNoise OFF"}</span>
         </div>
-        <div>v1.2.0 / P2P / w3ritt</div>
+        <div>v1.2.1 / P2P / w3ritt</div>
       </footer>
     </div>
   );

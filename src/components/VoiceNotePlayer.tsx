@@ -60,6 +60,7 @@ export function VoiceNotePlayer({ mime, dataB64, durationMs }: Props) {
         setProgress(Math.min(1, el.currentTime / dur));
       }
     };
+    const onPlay = () => setPlaying(true);
     const onPause = () => setPlaying(false);
     const onEnded = () => {
       setPlaying(false);
@@ -67,12 +68,14 @@ export function VoiceNotePlayer({ mime, dataB64, durationMs }: Props) {
       setCurrent(0);
     };
     el.addEventListener("timeupdate", onTime);
+    el.addEventListener("play", onPlay);
     el.addEventListener("pause", onPause);
     el.addEventListener("ended", onEnded);
     el.addEventListener("loadedmetadata", onTime);
     return () => {
       el.pause();
       el.removeEventListener("timeupdate", onTime);
+      el.removeEventListener("play", onPlay);
       el.removeEventListener("pause", onPause);
       el.removeEventListener("ended", onEnded);
       el.removeEventListener("loadedmetadata", onTime);
@@ -84,11 +87,8 @@ export function VoiceNotePlayer({ mime, dataB64, durationMs }: Props) {
     if (!el || !blobUrl) return;
     if (playing) {
       el.pause();
-      setPlaying(false);
     } else {
-      el.play()
-        .then(() => setPlaying(true))
-        .catch(() => {});
+      el.play().catch(() => {});
     }
   };
 
@@ -104,7 +104,7 @@ export function VoiceNotePlayer({ mime, dataB64, durationMs }: Props) {
       </button>
       <div className="voice-bars" aria-hidden="true">
         {BARS.map((h, i) => {
-          const filled = i / BARS.length <= progress;
+          const filled = progress > 0 && i / BARS.length <= progress;
           return (
             <span
               key={i}
