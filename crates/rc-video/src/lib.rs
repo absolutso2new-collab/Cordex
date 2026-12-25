@@ -169,7 +169,20 @@ fn probe_encoder(ffmpeg: &Path, encoder: &str) -> bool {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    cmd.status().map(|s| s.success()).unwrap_or(false)
+    let Ok(mut child) = cmd.spawn() else {
+        return false;
+    };
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(4) {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+            Err(_) => break,
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    false
 }
 
 /// Active screen capture + hardware H.264 Annex-B streamer with Watch-on-Demand support.
@@ -520,10 +533,9 @@ impl ScreenStreamer {
                     }
                 }
 
-                if let Ok(mut g) = child_slot.lock() {
-                    if let Some(mut c) = g.take() {
-                        let _ = c.start_kill();
-                    }
+                let old_child = child_slot.lock().ok().and_then(|mut g| g.take());
+                if let Some(mut c) = old_child {
+                    let _ = c.kill().await;
                 }
 
                 // Protect against tight respawn spin-loop with ddagrab -> gdigrab -> libx264 fallback
@@ -532,12 +544,12 @@ impl ScreenStreamer {
                 {
                     if launch_ts.elapsed() < Duration::from_secs(2) {
                         fast_failures += 1;
-                        if use_ddagrab && fast_failures == 1 {
+                        if use_ddagrab && cfg.window_title.is_none() {
                             warn!("ddagrab exited immediately, falling back to gdigrab");
                             use_ddagrab = false;
                             continue;
                         }
-                        if active_vendor != GpuVendor::Cpu && fast_failures == 2 {
+                        if active_vendor != GpuVendor::Cpu {
                             warn!("HW encoder failed, falling back to CPU libx264");
                             active_vendor = GpuVendor::Cpu;
                             continue;
@@ -547,7 +559,10 @@ impl ScreenStreamer {
                             break;
                         }
                         let backoff = Duration::from_millis(500 * (1 << fast_failures.min(3)));
-                        tokio::time::sleep(backoff).await;
+                        tokio::select! {
+                            _ = wake_clone.notified() => {}
+                            _ = tokio::time::sleep(backoff) => {}
+                        }
                     } else {
                         fast_failures = 0;
                     }

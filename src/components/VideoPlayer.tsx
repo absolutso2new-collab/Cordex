@@ -53,11 +53,13 @@ export function VideoPlayer({ streamerId, streamerNick, meta, onClose }: Props) 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const pinnedRef = useRef(false);
   const [fps, setFps] = useState(0);
+  const [hasFrame, setHasFrame] = useState(false);
   const [pinned, setPinned] = useState(false);
   const [decoderErr, setDecoderErr] = useState<string | null>(null);
 
   useEffect(() => {
     setDecoderErr(null);
+    setHasFrame(false);
     if (typeof VideoDecoder === "undefined") {
       setDecoderErr("WebCodecs VideoDecoder недоступен");
       return;
@@ -84,12 +86,16 @@ export function VideoPlayer({ streamerId, streamerNick, meta, onClose }: Props) 
       activeCodec = "";
     };
 
-    const makeDecoder = () =>
-      new VideoDecoder({
+    const makeDecoder = () => {
+      let selfDec: VideoDecoder | null = null;
+      selfDec = new VideoDecoder({
         output: (frame) => {
           try {
-            if (disposed.current) return;
-            gotOutput = true;
+            if (disposed.current || decoder !== selfDec) return;
+            if (!gotOutput) {
+              gotOutput = true;
+              setHasFrame(true);
+            }
             const canvas = canvasRef.current;
             if (canvas) {
               if (
@@ -115,14 +121,19 @@ export function VideoPlayer({ streamerId, streamerNick, meta, onClose }: Props) 
             frame.close();
           }
         },
-        error: () => {
+        error: (err) => {
+          if (disposed.current || decoder !== selfDec) return;
           if (!gotOutput && !forceSoftware) {
             forceSoftware = true;
+          } else if (!gotOutput && forceSoftware) {
+            setDecoderErr(err.message || "Ошибка декодирования видеопотока");
           }
           waitingForKey = true;
           closeDecoder();
         },
       });
+      return selfDec;
+    };
 
     const configureForKeyframe = (data: Uint8Array) => {
       const codec = parseAvcCodecFromAnnexB(data);
@@ -170,7 +181,7 @@ export function VideoPlayer({ streamerId, streamerNick, meta, onClose }: Props) 
     listen<VideoFramePayload>("cordex://video-frame", (ev) => {
       if (disposed.current) return;
       const p = ev.payload;
-      if (p.sender_id !== streamerId && p.sender_id !== "remote") return;
+      if (p.sender_id !== streamerId) return;
       if (waitingForKey && !p.is_keyframe) return;
 
       const data = base64ToUint8(p.data_b64);
@@ -271,7 +282,17 @@ export function VideoPlayer({ streamerId, streamerNick, meta, onClose }: Props) 
         {decoderErr ? (
           <div className="video-placeholder">{decoderErr}</div>
         ) : (
-          <canvas ref={canvasRef} className="video-canvas" aria-label="Трансляция экрана" />
+          <>
+            {!hasFrame && (
+              <div className="video-placeholder">Подключение к видеопотоку...</div>
+            )}
+            <canvas
+              ref={canvasRef}
+              className="video-canvas"
+              style={{ display: hasFrame ? "block" : "none" }}
+              aria-label="Трансляция экрана"
+            />
+          </>
         )}
       </div>
     </div>

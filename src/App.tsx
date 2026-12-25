@@ -9,11 +9,13 @@ import {
   Hash,
   HeadphoneOff,
   Headphones,
+  LogOut,
   Mic,
   MicOff,
   Monitor,
   MonitorOff,
   Paperclip,
+  Phone,
   PhoneOff,
   Plus,
   Reply,
@@ -37,6 +39,7 @@ import {
 } from "./types";
 import { VideoPlayer } from "./components/VideoPlayer";
 import { VoiceNotePlayer } from "./components/VoiceNotePlayer";
+import { ProfileMediaDrawer } from "./components/ProfileMediaDrawer";
 
 const MAX_UPLOAD_BYTES = 16 * 1024 * 1024; // 16 MB inline E2EE attachment limit
 const ALLOWED_IMAGE_MIMES = new Set([
@@ -137,6 +140,13 @@ export default function App() {
   const [copied, setCopied] = useState(false);
   const copiedTimerRef = useRef<number | null>(null);
   const [showMembers, setShowMembers] = useState(true);
+  const [inVoice, setInVoice] = useState(false);
+  const voiceBusyRef = useRef(false);
+  const [activeDmPeerId, setActiveDmPeerId] = useState<string | null>(null);
+  const activeDmPeerIdRef = useRef<string | null>(null);
+  const [unreadDms, setUnreadDms] = useState<Record<string, number>>({});
+  const [profileOpen, setProfileOpen] = useState(false);
+  const [roomModalOpen, setRoomModalOpen] = useState(false);
 
   const [streams, setStreams] = useState<Record<string, StreamMeta>>({});
   const [watchingId, setWatchingId] = useState<string | null>(null);
@@ -191,11 +201,27 @@ export default function App() {
     setRecSec(0);
   };
 
+  const setActiveDmSynced = (id: string | null) => {
+    activeDmPeerIdRef.current = id;
+    setActiveDmPeerId(id);
+    setReplySynced(null);
+    if (id) {
+      setUnreadDms((prev) => {
+        if (!prev[id]) return prev;
+        const copy = { ...prev };
+        delete copy[id];
+        return copy;
+      });
+    }
+  };
+
   const resetRoomState = () => {
     stopRecordingStream();
     attachReqIdRef.current++;
     dragCounterRef.current = 0;
+    voiceBusyRef.current = false;
     roomRef.current = null;
+    activeDmPeerIdRef.current = null;
     setRoom(null);
     setPeers([]);
     setMessages([]);
@@ -208,6 +234,11 @@ export default function App() {
     setIsStreaming(false);
     setStartingShare(false);
     setShareModal(false);
+    setRoomModalOpen(false);
+    setInVoice(false);
+    setActiveDmPeerId(null);
+    setUnreadDms({});
+    setProfileOpen(false);
     setSelectedPeer(null);
     setPeerVolumes({});
     setMicLevel(0);
@@ -253,6 +284,9 @@ export default function App() {
           setPeers((prev) =>
             prev.map((p) => (p.peer_id === e.payload.peer_id ? e.payload : p))
           );
+          if (e.payload.peer_id === roomRef.current?.my_peer_id) {
+            setInVoice(e.payload.in_voice);
+          }
         }),
         listen<string>("cordex://peer-left", (e) => {
           setPeers((prev) => prev.filter((p) => p.peer_id !== e.payload));
@@ -262,9 +296,33 @@ export default function App() {
             return copy;
           });
           setWatchingId((cur) => (cur === e.payload ? null : cur));
+          if (activeDmPeerIdRef.current === e.payload) {
+            activeDmPeerIdRef.current = null;
+            setActiveDmPeerId(null);
+            setReplySynced(null);
+          }
+          setSelectedPeer((cur) => (cur === e.payload ? null : cur));
+          setUnreadDms((prev) => {
+            if (!prev[e.payload]) return prev;
+            const copy = { ...prev };
+            delete copy[e.payload];
+            return copy;
+          });
         }),
         listen<ChatMessage>("cordex://chat", (e) => {
           setMessages((prev) => [...prev.slice(-199), e.payload]);
+          const myId = roomRef.current?.my_peer_id;
+          if (
+            myId &&
+            e.payload.target_peer_id === myId &&
+            e.payload.sender_id !== myId &&
+            e.payload.sender_id !== activeDmPeerIdRef.current
+          ) {
+            setUnreadDms((prev) => ({
+              ...prev,
+              [e.payload.sender_id]: (prev[e.payload.sender_id] || 0) + 1,
+            }));
+          }
         }),
         listen<{ peer_id: string; meta: StreamMeta | null }>("cordex://stream-announced", (e) => {
           setStreams((prev) => {
@@ -311,7 +369,7 @@ export default function App() {
   useEffect(() => {
     if (!room) return;
     const onGlobalPaste = (e: ClipboardEvent) => {
-      if (shareModal || settingsOpen || lightboxSrc) return;
+      if (shareModal || settingsOpen || lightboxSrc || roomModalOpen) return;
       const target = e.target as HTMLElement | null;
       if (target && target.classList.contains("composer-input")) return;
       const items = e.clipboardData?.items;
@@ -329,20 +387,21 @@ export default function App() {
     };
     window.addEventListener("paste", onGlobalPaste);
     return () => window.removeEventListener("paste", onGlobalPaste);
-  }, [room, shareModal, settingsOpen, lightboxSrc]);
+  }, [room, shareModal, settingsOpen, lightboxSrc, roomModalOpen]);
 
   useEffect(() => {
-    if (!shareModal && !settingsOpen && !lightboxSrc) return;
+    if (!shareModal && !settingsOpen && !lightboxSrc && !roomModalOpen) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         setShareModal(false);
         setSettingsOpen(false);
         setLightboxSrc(null);
+        setRoomModalOpen(false);
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [shareModal, settingsOpen, lightboxSrc]);
+  }, [shareModal, settingsOpen, lightboxSrc, roomModalOpen]);
 
   const applyAudio = async (patch: Partial<AudioSettings>) => {
     const next = { ...audioRef.current, ...patch };
@@ -356,7 +415,7 @@ export default function App() {
   };
 
   useEffect(() => {
-    if (!audio.ptt_mode || !room) return;
+    if (!audio.ptt_mode || !room || !inVoice) return;
     const setPtt = (active: boolean) => {
       if (audioRef.current.ptt_active === active) return;
       applyAudio({ ptt_active: active });
@@ -396,7 +455,7 @@ export default function App() {
       window.removeEventListener("blur", onBlur);
       setPtt(false);
     };
-  }, [audio.ptt_mode, room]);
+  }, [audio.ptt_mode, room, inVoice]);
 
   const joinByCodeDirect = async (code: string) => {
     if (busy || !code.trim()) return;
@@ -410,6 +469,7 @@ export default function App() {
         nickname: nick,
       });
       resetRoomState();
+      setRoomModalOpen(false);
       roomRef.current = snap;
       setRoom(snap);
       setPeers(snap.peers);
@@ -437,6 +497,8 @@ export default function App() {
         roomName: roomName.trim() || "Squad",
         nickname: nick,
       });
+      resetRoomState();
+      setRoomModalOpen(false);
       roomRef.current = snap;
       setRoom(snap);
       setPeers(snap.peers);
@@ -453,6 +515,31 @@ export default function App() {
     await invoke("cmd_leave_room").catch(() => {});
     resetRoomState();
     setError(null);
+  };
+
+  const toggleVoiceCall = async () => {
+    if (voiceBusyRef.current || !roomRef.current) return;
+    voiceBusyRef.current = true;
+    const startCode = roomRef.current.invite_code;
+    setError(null);
+    try {
+      if (inVoice) {
+        await invoke("cmd_leave_voice").catch(() => {});
+        if (roomRef.current?.invite_code === startCode) {
+          setInVoice(false);
+          setMicLevel(0);
+        }
+      } else {
+        await invoke("cmd_join_voice");
+        if (roomRef.current?.invite_code === startCode) {
+          setInVoice(true);
+        }
+      }
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      voiceBusyRef.current = false;
+    }
   };
 
   const attachFileBlob = async (file: File) => {
@@ -531,6 +618,7 @@ export default function App() {
         ? new MediaRecorder(stream, { mimeType: mime })
         : new MediaRecorder(stream);
       const actualMime = mr.mimeType || mime || "audio/webm";
+      const startRoomCode = roomRef.current.invite_code;
       recChunksRef.current = [];
       recStartRef.current = Date.now();
       mr.ondataavailable = (ev) => {
@@ -541,15 +629,17 @@ export default function App() {
         const blob = new Blob(recChunksRef.current, { type: actualMime });
         recChunksRef.current = [];
         stopRecordingStream();
-        if (blob.size < 200 || !roomRef.current) return;
+        if (blob.size < 200 || roomRef.current?.invite_code !== startRoomCode) return;
         if (blob.size > MAX_UPLOAD_BYTES) {
           setError("Голосовое сообщение слишком длинное");
           return;
         }
         try {
           const b64 = await fileToBase64(blob);
+          if (roomRef.current?.invite_code !== startRoomCode) return;
           await invoke("cmd_send_chat", {
             text: "",
+            targetPeerId: activeDmPeerIdRef.current,
             replyTo: replyToRef.current?.id ?? null,
             attachment: {
               kind: "Voice",
@@ -591,6 +681,7 @@ export default function App() {
     try {
       await invoke("cmd_send_chat", {
         text,
+        targetPeerId: activeDmPeerId,
         replyTo: replyId,
         attachment: att,
       });
@@ -694,6 +785,19 @@ export default function App() {
     peers.find((p) => p.peer_id === watchingId)?.nickname || "Screen";
   const otherLiveStreams = Object.entries(streams).filter(([id]) => id !== watchingId);
 
+  const activeDmPeer = activeDmPeerId
+    ? peers.find((p) => p.peer_id === activeDmPeerId) ?? null
+    : null;
+  const voicePeers = peers.filter((p) => p.in_voice);
+  const visibleMessages = messages.filter((m) => {
+    if (!room) return false;
+    if (!activeDmPeerId) return m.target_peer_id === null;
+    return (
+      (m.sender_id === room.my_peer_id && m.target_peer_id === activeDmPeerId) ||
+      (m.sender_id === activeDmPeerId && m.target_peer_id === room.my_peer_id)
+    );
+  });
+
   return (
     <div className="app-root">
       <div className="app-body">
@@ -740,7 +844,8 @@ export default function App() {
             className="rail-btn"
             title="Создать или войти в комнату"
             onClick={() => {
-              if (room) handleLeave();
+              setError(null);
+              if (room) setRoomModalOpen(true);
             }}
           >
             <Plus size={18} />
@@ -855,88 +960,134 @@ export default function App() {
             <aside className="channel-sidebar">
               <div className="room-header">
                 <span className="room-header-name">{room.room_name}</span>
-                <button className="btn" onClick={copyInvite} title="Копировать код приглашения">
-                  {copied ? <Check size={13} /> : <Copy size={13} />}
-                  <span>{copied ? "Скопировано" : "Код"}</span>
-                </button>
+                <div className="voice-strip-actions">
+                  <button className="btn" onClick={copyInvite} title="Копировать код приглашения">
+                    {copied ? <Check size={13} /> : <Copy size={13} />}
+                    <span>{copied ? "Скопировано" : "Код"}</span>
+                  </button>
+                  <button
+                    className="icon-btn danger"
+                    onClick={handleLeave}
+                    title="Выйти из комнаты"
+                  >
+                    <LogOut size={14} />
+                  </button>
+                </div>
               </div>
 
               <div className="channel-list">
                 <div className="channel-group">
                   <div className="channel-group-title">Текстовые каналы</div>
-                  <button className="channel-item active">
+                  <button
+                    className={`channel-item ${activeDmPeerId === null ? "active" : ""}`}
+                    onClick={() => setActiveDmSynced(null)}
+                  >
                     <Hash size={15} />
                     <span>общий</span>
                   </button>
                 </div>
 
+                {peers.some((p) => p.peer_id !== room.my_peer_id) && (
+                  <div className="channel-group">
+                    <div className="channel-group-title">Личные чаты</div>
+                    {peers
+                      .filter((p) => p.peer_id !== room.my_peer_id)
+                      .map((p) => {
+                        const unread = unreadDms[p.peer_id] || 0;
+                        return (
+                          <button
+                            key={p.peer_id}
+                            className={`channel-item ${activeDmPeerId === p.peer_id ? "active" : ""}`}
+                            onClick={() => setActiveDmSynced(p.peer_id)}
+                          >
+                            <span className={`avatar sm ${avatarColorClass(p.nickname)}`}>
+                              {initials(p.nickname)}
+                            </span>
+                            <span className="member-name">{p.nickname}</span>
+                            {unread > 0 && <span className="live-tag">{unread}</span>}
+                          </button>
+                        );
+                      })}
+                  </div>
+                )}
+
                 <div className="channel-group">
                   <div className="channel-group-title">Голосовой канал</div>
-                  <div className="channel-item active">
+                  <button
+                    className={`channel-item ${inVoice ? "active" : ""}`}
+                    onClick={() => !inVoice && toggleVoiceCall()}
+                    title={inVoice ? "Вы в голосовом канале" : "Войти в голосовой канал"}
+                  >
                     <Volume2 size={15} />
-                    <span>Голосовая ({peers.length})</span>
-                  </div>
-                  <div className="voice-roster">
-                    {peers.map((p) => {
-                      const hasStream = Boolean(streams[p.peer_id]);
-                      return (
-                        <div
-                          className="voice-member"
-                          key={p.peer_id}
-                          onClick={() =>
-                            hasStream && toggleWatch(p.peer_id, watchingId !== p.peer_id)
-                          }
-                        >
-                          <span
-                            className={`avatar sm ${avatarColorClass(p.nickname)} ${
-                              p.speaking ? "speaking" : ""
-                            }`}
+                    <span>Голосовая ({voicePeers.length})</span>
+                  </button>
+                  {voicePeers.length > 0 && (
+                    <div className="voice-roster">
+                      {voicePeers.map((p) => {
+                        const hasStream = Boolean(streams[p.peer_id]);
+                        return (
+                          <div
+                            className="voice-member"
+                            key={p.peer_id}
+                            onClick={() =>
+                              hasStream && toggleWatch(p.peer_id, watchingId !== p.peer_id)
+                            }
                           >
-                            {initials(p.nickname)}
-                          </span>
-                          <span className="member-name">{p.nickname}</span>
-                          {hasStream && <span className="live-tag">LIVE</span>}
-                          {p.muted && <MicOff size={12} />}
-                          {p.deafened && <HeadphoneOff size={12} />}
-                        </div>
-                      );
-                    })}
-                  </div>
+                            <span
+                              className={`avatar sm ${avatarColorClass(p.nickname)} ${
+                                p.speaking ? "speaking" : ""
+                              }`}
+                            >
+                              {initials(p.nickname)}
+                            </span>
+                            <span className="member-name">{p.nickname}</span>
+                            {hasStream && <span className="live-tag">LIVE</span>}
+                            {p.muted && <MicOff size={12} />}
+                            {p.deafened && <HeadphoneOff size={12} />}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
               </div>
 
-              {/* Voice Connection Strip */}
-              <div className="voice-status-strip">
-                <div className="voice-status-text">
-                  <span className="voice-status-ok">Голос подключён</span>
-                  <span className="voice-status-sub">Шифрование E2EE</span>
+              {/* Voice Connection Strip (only shown when actually in voice call) */}
+              {inVoice && (
+                <div className="voice-status-strip">
+                  <div className="voice-status-text">
+                    <span className="voice-status-ok">Голос подключён</span>
+                    <span className="voice-status-sub">Шифрование E2EE</span>
+                  </div>
+                  <div className="voice-strip-actions">
+                    <button
+                      className={`icon-btn ${isStreaming ? "active" : ""}`}
+                      onClick={() => (isStreaming ? stopShare() : setShareModal(true))}
+                      title={isStreaming ? "Остановить демку" : "Демонстрация экрана"}
+                    >
+                      {isStreaming ? <MonitorOff size={15} /> : <Monitor size={15} />}
+                    </button>
+                    <button
+                      className="icon-btn danger"
+                      onClick={toggleVoiceCall}
+                      title="Выйти из голосового звонка"
+                    >
+                      <PhoneOff size={15} />
+                    </button>
+                  </div>
                 </div>
-                <div className="voice-strip-actions">
-                  <button
-                    className={`icon-btn ${isStreaming ? "active" : ""}`}
-                    onClick={() => (isStreaming ? stopShare() : setShareModal(true))}
-                    title={isStreaming ? "Остановить демку" : "Демонстрация экрана"}
-                  >
-                    {isStreaming ? <MonitorOff size={15} /> : <Monitor size={15} />}
-                  </button>
-                  <button
-                    className="icon-btn danger"
-                    onClick={handleLeave}
-                    title="Отключиться"
-                  >
-                    <PhoneOff size={15} />
-                  </button>
-                </div>
-              </div>
+              )}
 
               {/* User Profile Dock */}
               <div className="user-dock">
-                <div className="mic-meter">
-                  <div
-                    className="mic-meter-fill"
-                    style={{ transform: `scaleX(${Math.min(1, micLevel * 1.4)})` }}
-                  />
-                </div>
+                {inVoice && (
+                  <div className="mic-meter">
+                    <div
+                      className="mic-meter-fill"
+                      style={{ transform: `scaleX(${Math.min(1, micLevel * 1.4)})` }}
+                    />
+                  </div>
+                )}
                 <div className="user-dock-row">
                   <div className="user-dock-id">
                     <span className={`avatar sm ${avatarColorClass(nickname)}`}>
@@ -961,6 +1112,13 @@ export default function App() {
                       {audio.deafened ? <HeadphoneOff size={15} /> : <Headphones size={15} />}
                     </button>
                     <button
+                      className={`icon-btn ${isStreaming ? "active" : ""}`}
+                      onClick={() => (isStreaming ? stopShare() : setShareModal(true))}
+                      title={isStreaming ? "Остановить демку" : "Демонстрация экрана"}
+                    >
+                      {isStreaming ? <MonitorOff size={15} /> : <Monitor size={15} />}
+                    </button>
+                    <button
                       className="icon-btn"
                       onClick={() => setSettingsOpen(true)}
                       title="Настройки"
@@ -976,17 +1134,48 @@ export default function App() {
             <section className="center-col">
               <header className="channel-header">
                 <div className="channel-header-left">
-                  <Hash size={16} />
-                  <span className="channel-header-title">общий</span>
-                  <span className="channel-header-sub">
-                    Фото, файлы, голосовые и Ctrl+V из буфера
-                  </span>
+                  <button
+                    className="header-profile-btn"
+                    onClick={() => setProfileOpen((v) => !v)}
+                    title="Открыть профиль и историю медиа (фото, файлы, голосовые, ссылки)"
+                  >
+                    {activeDmPeer ? (
+                      <>
+                        <span className={`avatar sm ${avatarColorClass(activeDmPeer.nickname)}`}>
+                          {initials(activeDmPeer.nickname)}
+                        </span>
+                        <span className="channel-header-title">{activeDmPeer.nickname}</span>
+                        <span className="channel-header-sub">
+                          {activeDmPeer.in_voice ? "в звонке" : "в сети"}
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        <Hash size={16} />
+                        <span className="channel-header-title">общий</span>
+                        <span className="channel-header-sub">
+                          Профиль, фото, файлы и ссылки
+                        </span>
+                      </>
+                    )}
+                  </button>
                 </div>
                 <div className="channel-header-right">
                   {toast && <span className="mono-stat">{toast}</span>}
                   <button
-                    className={`icon-btn ${showMembers ? "active" : ""}`}
-                    onClick={() => setShowMembers((v) => !v)}
+                    className={`btn ${inVoice ? "btn-danger" : "btn-primary"}`}
+                    onClick={toggleVoiceCall}
+                    title={inVoice ? "Завершить звонок" : "Позвонить"}
+                  >
+                    {inVoice ? <PhoneOff size={14} /> : <Phone size={14} />}
+                    <span>{inVoice ? "Завершить" : "Позвонить"}</span>
+                  </button>
+                  <button
+                    className={`icon-btn ${showMembers && !profileOpen ? "active" : ""}`}
+                    onClick={() => {
+                      setProfileOpen(false);
+                      setShowMembers((v) => !v);
+                    }}
                     title="Список участников"
                   >
                     <Users size={15} />
@@ -1055,16 +1244,20 @@ export default function App() {
                 onDrop={handleDrop}
               >
                 <div className="chat-list">
-                  {messages.length === 0 ? (
+                  {visibleMessages.length === 0 ? (
                     <div className="chat-welcome">
-                      <h3>Добро пожаловать в {room.room_name}</h3>
+                      <h3>
+                        {activeDmPeer
+                          ? `Личный чат с ${activeDmPeer.nickname}`
+                          : `Добро пожаловать в ${room.room_name}`}
+                      </h3>
                       <span>
                         Сквозное шифрование XChaCha20-Poly1305. Перетащи файл, вставь скриншот по
                         Ctrl+V или запиши голосовое.
                       </span>
                     </div>
                   ) : (
-                    messages.map((m) => {
+                    visibleMessages.map((m) => {
                       const replied =
                         m.reply_to !== null
                           ? messages.find((x) => x.id === m.reply_to)
@@ -1241,7 +1434,11 @@ export default function App() {
                         onKeyDown={(e) =>
                           e.key === "Enter" && !e.nativeEvent.isComposing && handleSendChat()
                         }
-                        placeholder="Написать в #общий (Ctrl+V для фото)..."
+                        placeholder={
+                          activeDmPeer
+                            ? `Написать ${activeDmPeer.nickname} (Ctrl+V для фото)...`
+                            : "Написать в #общий (Ctrl+V для фото)..."
+                        }
                       />
                     )}
 
@@ -1268,71 +1465,108 @@ export default function App() {
               </div>
             </section>
 
-            {/* 4. Right Members Panel */}
-            {showMembers && (
-              <aside className="members-panel">
-                <div className="channel-group-title">В сети ({peers.length})</div>
-                {peers.map((p) => {
-                  const vol = peerVolumes[p.peer_id] ?? 100;
-                  const hasStream = Boolean(streams[p.peer_id]);
-                  const isSelf = p.peer_id === room.my_peer_id;
-                  return (
-                    <div className="member-card" key={p.peer_id}>
-                      <div
-                        className={`member-row ${isSelf ? "is-self" : ""}`}
-                        onClick={() =>
-                          !isSelf &&
-                          setSelectedPeer((cur) => (cur === p.peer_id ? null : p.peer_id))
-                        }
-                      >
-                        <span
-                          className={`avatar sm ${avatarColorClass(p.nickname)} ${
-                            p.speaking ? "speaking" : ""
-                          }`}
+            {/* 4. Right Panel: Telegram-style Profile & Media History OR Members List */}
+            {profileOpen ? (
+              <ProfileMediaDrawer
+                title={activeDmPeer ? activeDmPeer.nickname : room.room_name}
+                subtitle={
+                  activeDmPeer
+                    ? activeDmPeer.in_voice
+                      ? "В голосовом звонке"
+                      : "В сети"
+                    : `Участников: ${peers.length}`
+                }
+                avatarText={initials(activeDmPeer ? activeDmPeer.nickname : room.room_name)}
+                avatarClass={avatarColorClass(
+                  activeDmPeer ? activeDmPeer.nickname : room.room_name
+                )}
+                peer={activeDmPeer}
+                isSelf={activeDmPeer?.peer_id === room.my_peer_id}
+                inVoice={inVoice}
+                volume={activeDmPeer ? (peerVolumes[activeDmPeer.peer_id] ?? 100) : 100}
+                messages={visibleMessages}
+                onClose={() => setProfileOpen(false)}
+                onCallToggle={toggleVoiceCall}
+                onVolumeChange={(v) => {
+                  if (!activeDmPeer) return;
+                  setPeerVolumes((prev) => ({ ...prev, [activeDmPeer.peer_id]: v }));
+                  invoke("cmd_set_peer_volume", {
+                    peerId: activeDmPeer.peer_id,
+                    volume: v / 100,
+                  }).catch(() => {});
+                }}
+                onOpenImage={(src) => setLightboxSrc(src)}
+                onSaveAttachment={saveAttachment}
+                onCopyLink={copyText}
+              />
+            ) : (
+              showMembers && (
+                <aside className="members-panel">
+                  <div className="channel-group-title">В сети ({peers.length})</div>
+                  {peers.map((p) => {
+                    const vol = peerVolumes[p.peer_id] ?? 100;
+                    const hasStream = Boolean(streams[p.peer_id]);
+                    const isSelf = p.peer_id === room.my_peer_id;
+                    return (
+                      <div className="member-card" key={p.peer_id}>
+                        <div
+                          className={`member-row ${isSelf ? "is-self" : ""}`}
+                          onClick={() => {
+                            if (isSelf) return;
+                            setActiveDmSynced(p.peer_id);
+                            setSelectedPeer((cur) => (cur === p.peer_id ? null : p.peer_id));
+                          }}
+                          title={isSelf ? undefined : "Открыть личный чат и громкость"}
                         >
-                          {initials(p.nickname)}
-                          <span className="online-dot" />
-                        </span>
-                        <span className="member-name">
-                          {p.nickname}
-                          {isSelf ? " (вы)" : ""}
-                        </span>
-                        {hasStream && (
-                          <button
-                            className="live-tag"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              toggleWatch(p.peer_id, watchingId !== p.peer_id);
-                            }}
+                          <span
+                            className={`avatar sm ${avatarColorClass(p.nickname)} ${
+                              p.speaking ? "speaking" : ""
+                            }`}
                           >
-                            LIVE
-                          </button>
+                            {initials(p.nickname)}
+                            <span className="online-dot" />
+                          </span>
+                          <span className="member-name">
+                            {p.nickname}
+                            {isSelf ? " (вы)" : ""}
+                          </span>
+                          {hasStream && (
+                            <button
+                              className="live-tag"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                toggleWatch(p.peer_id, watchingId !== p.peer_id);
+                              }}
+                            >
+                              LIVE
+                            </button>
+                          )}
+                        </div>
+
+                        {selectedPeer === p.peer_id && !isSelf && (
+                          <div className="peer-vol">
+                            <input
+                              type="range"
+                              min={0}
+                              max={200}
+                              value={vol}
+                              onChange={(e) => {
+                                const v = Number(e.target.value);
+                                setPeerVolumes((prev) => ({ ...prev, [p.peer_id]: v }));
+                                invoke("cmd_set_peer_volume", {
+                                  peerId: p.peer_id,
+                                  volume: v / 100,
+                                }).catch(() => {});
+                              }}
+                            />
+                            <span>{vol}%</span>
+                          </div>
                         )}
                       </div>
-
-                      {selectedPeer === p.peer_id && !isSelf && (
-                        <div className="peer-vol">
-                          <input
-                            type="range"
-                            min={0}
-                            max={200}
-                            value={vol}
-                            onChange={(e) => {
-                              const v = Number(e.target.value);
-                              setPeerVolumes((prev) => ({ ...prev, [p.peer_id]: v }));
-                              invoke("cmd_set_peer_volume", {
-                                peerId: p.peer_id,
-                                volume: v / 100,
-                              }).catch(() => {});
-                            }}
-                          />
-                          <span>{vol}%</span>
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-              </aside>
+                    );
+                  })}
+                </aside>
+              )
             )}
           </>
         )}
@@ -1502,6 +1736,87 @@ export default function App() {
         </div>
       )}
 
+      {/* Create / Join Room Modal (opened from '+' without leaving current room or dropping LIVE) */}
+      {roomModalOpen && (
+        <div
+          className="modal-backdrop"
+          onClick={() => !busy && setRoomModalOpen(false)}
+        >
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-head">
+              <h3>Создать или войти в комнату</h3>
+              <button
+                className="icon-btn"
+                disabled={busy}
+                onClick={() => setRoomModalOpen(false)}
+              >
+                <X size={14} />
+              </button>
+            </div>
+            <div className="tabs">
+              <button
+                className={`tab-btn ${mode === "create" ? "active" : ""}`}
+                onClick={() => {
+                  setMode("create");
+                  setError(null);
+                }}
+              >
+                Создать комнату
+              </button>
+              <button
+                className={`tab-btn ${mode === "join" ? "active" : ""}`}
+                onClick={() => {
+                  setMode("join");
+                  setError(null);
+                }}
+              >
+                Войти по коду
+              </button>
+            </div>
+            {mode === "create" ? (
+              <div className="field">
+                <label>Название комнаты</label>
+                <input
+                  className="input"
+                  value={roomName}
+                  maxLength={40}
+                  onChange={(e) => setRoomName(e.target.value)}
+                  onKeyDown={(e) =>
+                    e.key === "Enter" && !e.nativeEvent.isComposing && handleEnterRoom()
+                  }
+                  placeholder="Squad"
+                />
+              </div>
+            ) : (
+              <div className="field">
+                <label>Код приглашения</label>
+                <input
+                  className="input mono"
+                  value={joinCode}
+                  onChange={(e) => setJoinCode(e.target.value)}
+                  onKeyDown={(e) =>
+                    e.key === "Enter" && !e.nativeEvent.isComposing && handleEnterRoom()
+                  }
+                  placeholder="CDX-..."
+                />
+              </div>
+            )}
+            {error && <div className="error-box">{error}</div>}
+            <button
+              className="btn btn-primary"
+              disabled={busy || (mode === "join" && !joinCode.trim())}
+              onClick={handleEnterRoom}
+            >
+              {busy
+                ? "Подключение..."
+                : mode === "create"
+                ? "Создать и перейти"
+                : "Подключиться"}
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Image Lightbox */}
       {lightboxSrc && (
         <div className="modal-backdrop" onClick={() => setLightboxSrc(null)}>
@@ -1520,7 +1835,7 @@ export default function App() {
           )}
           <span>{audio.noise_suppression ? "RNNoise ON" : "RNNoise OFF"}</span>
         </div>
-        <div>v1.1.0 / P2P / w3ritt</div>
+        <div>v1.2.0 / P2P / w3ritt</div>
       </footer>
     </div>
   );

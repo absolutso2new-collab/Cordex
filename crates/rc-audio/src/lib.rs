@@ -448,8 +448,16 @@ impl VoiceEngine {
         let mut resample_pos: f64 = 0.0;
         let step = in_rate as f64 / VOICE_SAMPLE_RATE as f64;
 
+        let mut cached_settings = settings
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+
         let mut process_mono_f32 = move |mono: &[f32]| {
-            let s = settings.lock().map(|g| g.clone()).unwrap_or_default();
+            if let Ok(g) = settings.try_lock() {
+                cached_settings = g.clone();
+            }
+            let s = &cached_settings;
 
             if in_rate == VOICE_SAMPLE_RATE {
                 for &v in mono {
@@ -524,7 +532,7 @@ impl VoiceEngine {
 
                 if voice_open {
                     if s.loopback_test {
-                        if let Ok(mut m) = mixer.lock() {
+                        if let Ok(mut m) = mixer.try_lock() {
                             if m.loopback_queue.len() < VOICE_SAMPLE_RATE as usize / 8 {
                                 m.loopback_queue.extend(&processed);
                             }

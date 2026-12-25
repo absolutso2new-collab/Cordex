@@ -34,6 +34,7 @@ export interface AudioSettings {
 export interface PeerInfo {
   peer_id: string;
   nickname: string;
+  in_voice: boolean;
   muted: boolean;
   deafened: boolean;
   speaking: boolean;
@@ -66,6 +67,7 @@ export interface ChatMessage {
   id: number;
   sender_id: string;
   sender_nick: string;
+  target_peer_id: string | null;
   text: string;
   reply_to: number | null;
   attachment: ChatAttachment | null;

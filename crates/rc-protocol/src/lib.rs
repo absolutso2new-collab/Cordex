@@ -32,6 +32,7 @@ pub enum ProtocolError {
 pub struct PeerInfo {
     pub peer_id: String,
     pub nickname: String,
+    pub in_voice: bool,
     pub muted: bool,
     pub deafened: bool,
     pub speaking: bool,
@@ -79,6 +80,7 @@ pub struct ChatMessage {
     pub id: u64,
     pub sender_id: String,
     pub sender_nick: String,
+    pub target_peer_id: Option<String>,
     pub text: String,
     pub reply_to: Option<u64>,
     pub attachment: Option<ChatAttachment>,
@@ -107,9 +109,10 @@ pub enum ControlMsg {
     /// Peer joined / left notifications.
     PeerJoined(PeerInfo),
     PeerLeft { peer_id: String },
-    /// Chat messages (text + optional image/voice/file attachment).
+    /// Chat messages (text + optional image/voice/file attachment, public or DM).
     ChatSend {
         text: String,
+        target_peer_id: Option<String>,
         reply_to: Option<u64>,
         attachment: Option<ChatAttachment>,
     },
@@ -257,6 +260,7 @@ mod tests {
     fn roundtrip_control_and_voice() {
         let msg = ControlMsg::ChatSend {
             text: "привет cordex".into(),
+            target_peer_id: None,
             reply_to: Some(42),
             attachment: None,
         };
