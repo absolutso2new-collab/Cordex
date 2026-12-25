@@ -4,7 +4,6 @@
   "description": "Cordex main window capabilities",
   "windows": ["main"],
   "permissions": [
-    "core:default",
-    "dialog:default"
+    "core:default"
   ]
 }

@@ -23,7 +23,7 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
       - name: Run Rust workspace tests
-        run: cargo test -p rc-protocol -p rc-crypto -p rc-net -p rc-audio
+        run: cargo test --workspace
       - name: Build Tauri NSIS installer
         run: npm run tauri build -- --bundles nsis
       - name: Build standalone server

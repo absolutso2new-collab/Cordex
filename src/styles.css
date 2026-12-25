@@ -16,7 +16,7 @@
   --text: #f0f2f6;
   --text-body: #d7dbe4;
   --text-2: #9ba2b2;
-  --text-3: #838b9c;
+  --text-3: #8c94a6;
   --accent: #435ad4;
   --accent-hover: #364bc0;
   --accent-ink: #f5f7ff;
@@ -476,6 +476,11 @@ select {
   flex-direction: column;
 }
 
+.video-stage:fullscreen {
+  height: 100%;
+  border-bottom: none;
+}
+
 .video-toolbar {
   height: 40px;
   padding: 0 12px;
@@ -485,12 +490,15 @@ select {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
 }
 
 .video-meta {
   display: flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
+  overflow: hidden;
 }
 
 .live-dot {
@@ -498,11 +506,15 @@ select {
   height: 8px;
   border-radius: 50%;
   background: var(--red);
+  flex-shrink: 0;
 }
 
 .video-author {
   font-weight: 600;
   font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .mono-stat {
@@ -813,6 +825,8 @@ select {
 
 .composer-input {
   flex: 1;
+  min-width: 0;
+  width: 0;
   background: transparent;
   border: none;
   color: var(--text);
@@ -1174,6 +1188,7 @@ select {
   align-items: center;
   justify-content: center;
   padding: 24px;
+  overflow-y: auto;
   background: var(--bg);
   color: var(--text);
 }
@@ -1181,6 +1196,7 @@ select {
 .lobby-card {
   width: 420px;
   max-width: calc(100vw - 96px);
+  margin: auto;
   background: var(--sidebar);
   color: var(--text);
   border: 1px solid var(--border-strong);
@@ -1189,6 +1205,21 @@ select {
   display: flex;
   flex-direction: column;
   gap: 16px;
+}
+
+@media (max-width: 1020px) {
+  .channel-sidebar {
+    width: 204px;
+  }
+  .members-panel,
+  .profile-drawer {
+    position: fixed;
+    top: 0;
+    right: 0;
+    bottom: 24px;
+    z-index: 30;
+    border-left: 1px solid var(--border-strong);
+  }
 }
 
 .lobby-head {

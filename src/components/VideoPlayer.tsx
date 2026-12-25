@@ -51,6 +51,7 @@ function parseAvcCodecFromAnnexB(data: Uint8Array): string {
 export function VideoPlayer({ streamerId, streamerNick, meta, onClose }: Props) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const mountedRef = useRef(true);
   const pinnedRef = useRef(false);
   const [fps, setFps] = useState(0);
   const [hasFrame, setHasFrame] = useState(false);
@@ -58,7 +59,9 @@ export function VideoPlayer({ streamerId, streamerNick, meta, onClose }: Props) 
   const [decoderErr, setDecoderErr] = useState<string | null>(null);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       if (pinnedRef.current) {
         pinnedRef.current = false;
         invoke("cmd_set_always_on_top", { enabled: false }).catch(() => {});
@@ -82,6 +85,7 @@ export function VideoPlayer({ streamerId, streamerNick, meta, onClose }: Props) 
     let gotOutput = false;
     let consecutiveErrors = 0;
     let lastFrameId: number | null = null;
+    let lastConfigureAt = 0;
     let waitingForKey = true;
     let framesInWindow = 0;
     let lastFpsTick = performance.now();
@@ -111,16 +115,15 @@ export function VideoPlayer({ streamerId, streamerNick, meta, onClose }: Props) 
             }
             const canvas = canvasRef.current;
             if (canvas) {
-              if (
-                canvas.width !== frame.displayWidth ||
-                canvas.height !== frame.displayHeight
-              ) {
-                canvas.width = frame.displayWidth;
-                canvas.height = frame.displayHeight;
+              const w = Math.min(frame.displayWidth, 4096);
+              const h = Math.min(frame.displayHeight, 4096);
+              if (canvas.width !== w || canvas.height !== h) {
+                canvas.width = w;
+                canvas.height = h;
               }
               const ctx = canvas.getContext("2d");
               if (ctx) {
-                ctx.drawImage(frame, 0, 0);
+                ctx.drawImage(frame, 0, 0, w, h);
               }
             }
             framesInWindow++;
@@ -140,7 +143,7 @@ export function VideoPlayer({ streamerId, streamerNick, meta, onClose }: Props) 
           if (!forceSoftware && (!gotOutput || consecutiveErrors >= 3)) {
             forceSoftware = true;
             consecutiveErrors = 0;
-          } else if (!gotOutput && forceSoftware) {
+          } else if (forceSoftware && (!gotOutput || consecutiveErrors >= 3)) {
             setDecoderErr(err.message || "Ошибка декодирования видеопотока");
           }
           waitingForKey = true;
@@ -208,7 +211,17 @@ export function VideoPlayer({ streamerId, streamerNick, meta, onClose }: Props) 
 
       if (p.is_keyframe) {
         const nextCodec = parseAvcCodecFromAnnexB(data);
+        const congested = decoder && decoder.decodeQueueSize > 3;
+        if (congested) {
+          if (!gotOutput) forceSoftware = true;
+          closeDecoder();
+        }
         if (!decoder || decoder.state !== "configured" || nextCodec !== activeCodec) {
+          const now = performance.now();
+          if (decoder && decoder.state === "configured" && now - lastConfigureAt < 400) {
+            return;
+          }
+          lastConfigureAt = now;
           configureForKeyframe(data);
         }
       } else if (!decoder || decoder.state !== "configured") {
@@ -222,7 +235,9 @@ export function VideoPlayer({ streamerId, streamerNick, meta, onClose }: Props) 
         return;
       }
 
-      if (!p.is_keyframe && decoder.decodeQueueSize > 6) {
+      if (decoder.decodeQueueSize > 6) {
+        if (!gotOutput) forceSoftware = true;
+        closeDecoder();
         waitingForKey = true;
         return;
       }
@@ -252,14 +267,16 @@ export function VideoPlayer({ streamerId, streamerNick, meta, onClose }: Props) 
   }, [streamerId]);
 
   const togglePin = async () => {
-    const next = !pinned;
-    setPinned(next);
+    const next = !pinnedRef.current;
     pinnedRef.current = next;
+    setPinned(next);
     try {
       await invoke("cmd_set_always_on_top", { enabled: next });
     } catch {
-      setPinned(!next);
-      pinnedRef.current = !next;
+      if (mountedRef.current) {
+        pinnedRef.current = !next;
+        setPinned(!next);
+      }
     }
   };
 
@@ -305,18 +322,16 @@ export function VideoPlayer({ streamerId, streamerNick, meta, onClose }: Props) 
         {decoderErr ? (
           <div className="video-placeholder">{decoderErr}</div>
         ) : (
-          <>
-            {!hasFrame && (
-              <div className="video-placeholder">Подключение к видеопотоку...</div>
-            )}
-            <canvas
-              ref={canvasRef}
-              className="video-canvas"
-              style={{ display: hasFrame ? "block" : "none" }}
-              aria-label="Трансляция экрана"
-            />
-          </>
+          !hasFrame && (
+            <div className="video-placeholder">Подключение к видеопотоку…</div>
+          )
         )}
+        <canvas
+          ref={canvasRef}
+          className="video-canvas"
+          style={{ display: hasFrame && !decoderErr ? "block" : "none" }}
+          aria-label="Трансляция экрана"
+        />
       </div>
     </div>
   );

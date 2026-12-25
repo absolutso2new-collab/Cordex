@@ -77,12 +77,17 @@ export function ProfileMediaDrawer({
         const matches = m.text.match(URL_RE);
         if (matches) {
           for (const rawUrl of matches) {
-            let url = rawUrl.replace(/[.,!?;:]+$/, "");
-            while (url.endsWith(")")) {
-              const opens = (url.match(/\(/g) || []).length;
-              const closes = (url.match(/\)/g) || []).length;
-              if (closes > opens) url = url.slice(0, -1);
-              else break;
+            let url = rawUrl;
+            let prev = "";
+            while (url !== prev) {
+              prev = url;
+              url = url.replace(/[.,!?;:'»’”]+$/, "");
+              while (url.endsWith(")")) {
+                const opens = (url.match(/\(/g) || []).length;
+                const closes = (url.match(/\)/g) || []).length;
+                if (closes > opens) url = url.slice(0, -1);
+                else break;
+              }
             }
             try {
               const parsed = new URL(url);

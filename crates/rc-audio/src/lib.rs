@@ -116,29 +116,87 @@ fn soft_limit(s: f32) -> f32 {
     }
 }
 
-struct PeerAudioStream {
-    decoder: Decoder,
-    pcm_queue: VecDeque<f32>,
-    last_seq: Option<u32>,
-    last_packet_at: Instant,
-    last_priority_at: Option<Instant>,
-    is_priority: bool,
-    volume: f32,
+fn sanitize_f32(v: f32, min: f32, max: f32, fallback: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(min, max)
+    } else {
+        fallback
+    }
 }
 
-impl PeerAudioStream {
+fn sanitize_settings(mut s: AudioSettings) -> AudioSettings {
+    s.vad_threshold = sanitize_f32(s.vad_threshold, 0.0, 1.0, 0.55);
+    s.input_gain = sanitize_f32(s.input_gain, 0.0, 2.0, 1.0);
+    s.output_gain = sanitize_f32(s.output_gain, 0.0, 2.0, 1.0);
+    s
+}
+
+#[derive(Clone, Copy)]
+struct InputSettingsSnap {
+    muted: bool,
+    deafened: bool,
+    noise_suppression: bool,
+    vad_threshold: f32,
+    ptt_mode: bool,
+    ptt_active: bool,
+    priority_speaker: bool,
+    input_gain: f32,
+    loopback_test: bool,
+}
+
+impl From<&AudioSettings> for InputSettingsSnap {
+    fn from(s: &AudioSettings) -> Self {
+        Self {
+            muted: s.muted,
+            deafened: s.deafened,
+            noise_suppression: s.noise_suppression,
+            vad_threshold: s.vad_threshold,
+            ptt_mode: s.ptt_mode,
+            ptt_active: s.ptt_active,
+            priority_speaker: s.priority_speaker,
+            input_gain: s.input_gain,
+            loopback_test: s.loopback_test,
+        }
+    }
+}
+
+struct PeerDecoderEntry {
+    decoder: Decoder,
+    last_seq: Option<u32>,
+    last_packet_at: Instant,
+}
+
+impl PeerDecoderEntry {
     fn new() -> Result<Self> {
         let decoder = Decoder::new(VOICE_SAMPLE_RATE, Channels::Mono)
             .map_err(|e| anyhow!("Opus decoder init failed: {e:?}"))?;
         Ok(Self {
             decoder,
-            pcm_queue: VecDeque::with_capacity(VOICE_SAMPLE_RATE as usize / 4),
             last_seq: None,
+            last_packet_at: Instant::now(),
+        })
+    }
+}
+
+struct PeerAudioStream {
+    pcm_queue: VecDeque<f32>,
+    last_packet_at: Instant,
+    last_priority_at: Option<Instant>,
+    is_priority: bool,
+    volume: f32,
+    last_sample: f32,
+}
+
+impl PeerAudioStream {
+    fn new(volume: f32) -> Self {
+        Self {
+            pcm_queue: VecDeque::with_capacity(VOICE_SAMPLE_RATE as usize / 4),
             last_packet_at: Instant::now(),
             last_priority_at: None,
             is_priority: false,
-            volume: 1.0,
-        })
+            volume,
+            last_sample: 0.0,
+        }
     }
 }
 
@@ -162,15 +220,16 @@ impl MixerState {
         }
     }
 
-    fn push_opus(&mut self, hdr: VoicePacketHeader, payload: &[u8]) {
-        let now = Instant::now();
-        // Periodically evict stale peer decoders (>30s inactive) to prevent memory growth
+    fn gc_stale(&mut self, now: Instant) {
         if now.duration_since(self.last_gc) > Duration::from_secs(10) {
             self.peers
                 .retain(|_, p| now.duration_since(p.last_packet_at) < Duration::from_secs(30));
             self.last_gc = now;
         }
+    }
 
+    fn push_pcm(&mut self, hdr: VoicePacketHeader, pcm: &[f32], now: Instant) {
+        self.gc_stale(now);
         let key = (hdr.sender_short, hdr.kind as u8);
         let vol = self
             .peer_volumes
@@ -180,74 +239,38 @@ impl MixerState {
         if !self.peers.contains_key(&key) && self.peers.len() >= 64 {
             return;
         }
-        let entry = match self.peers.entry(key) {
-            std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
-            std::collections::hash_map::Entry::Vacant(v) => {
-                let Ok(mut s) = PeerAudioStream::new() else {
-                    return;
-                };
-                s.volume = vol;
-                v.insert(s)
-            }
-        };
+        let entry = self
+            .peers
+            .entry(key)
+            .or_insert_with(|| PeerAudioStream::new(vol));
         entry.volume = vol;
-
-        // Sequence check BEFORE updating priority/timestamps (prevents replay/stale mutation)
-        if let Some(prev) = entry.last_seq {
-            let stale = now.duration_since(entry.last_packet_at) > Duration::from_secs(2);
-            if !stale {
-                let delta = hdr.seq.wrapping_sub(prev);
-                if delta == 0 || delta > 1000 {
-                    return;
-                }
-                if delta == 2 {
-                    let mut plc = [0f32; OPUS_FRAME];
-                    // Use Opus in-band FEC when payload is available, fallback to blind PLC
-                    let fec_res = if !payload.is_empty() {
-                        entry.decoder.decode_float(payload, &mut plc, true)
-                    } else {
-                        entry.decoder.decode_float(&[], &mut plc, false)
-                    };
-                    if let Ok(samples) = fec_res {
-                        entry.pcm_queue.extend(&plc[..samples]);
-                    }
-                }
-            }
-        }
         entry.is_priority = (hdr.flags & 1) != 0;
         if entry.is_priority {
             entry.last_priority_at = Some(now);
         }
         entry.last_packet_at = now;
-        entry.last_seq = Some(hdr.seq);
 
-        let mut decoded = [0f32; OPUS_FRAME];
-        let res = if payload.is_empty() {
-            entry.decoder.decode_float(&[], &mut decoded, false)
-        } else {
-            entry.decoder.decode_float(payload, &mut decoded, false)
-        };
-        if let Ok(samples) = res {
-            let max_queued = (VOICE_SAMPLE_RATE as usize * 160) / 1000;
-            if entry.pcm_queue.len() > max_queued {
-                let drop_n = entry.pcm_queue.len() - max_queued / 2;
-                entry.pcm_queue.drain(..drop_n);
-            }
-            entry.pcm_queue.extend(&decoded[..samples]);
+        let max_queued = (VOICE_SAMPLE_RATE as usize * 160) / 1000;
+        if entry.pcm_queue.len() > max_queued {
+            let drop_n = entry.pcm_queue.len() - max_queued / 2;
+            entry.pcm_queue.drain(..drop_n);
         }
+        entry.pcm_queue.extend(pcm);
     }
 
     fn mix_frame(&mut self, out_48k: &mut [f32], deafened: bool, master_gain: f32) {
         out_48k.fill(0.0);
+        let now = Instant::now();
+        self.gc_stale(now);
         if deafened {
             for p in self.peers.values_mut() {
                 p.pcm_queue.clear();
+                p.last_sample = 0.0;
             }
             self.loopback_queue.clear();
             return;
         }
 
-        let now = Instant::now();
         let priority_active = self.peers.values().any(|p| {
             p.is_priority
                 && p.last_priority_at
@@ -255,20 +278,40 @@ impl MixerState {
                     .unwrap_or(false)
         });
         let target_duck = if priority_active { 0.25 } else { 1.0 };
-        let alpha = if target_duck < self.duck_gain { 0.25 } else { 0.08 };
-        self.duck_gain += (target_duck - self.duck_gain) * alpha;
-        let current_duck = self.duck_gain;
+        let prev_duck = self.duck_gain;
+        // Sample-rate normalized attack (~30ms) / release (~150ms)
+        let dt_ms = (out_48k.len() as f32 * 1000.0) / VOICE_SAMPLE_RATE as f32;
+        let tau_ms = if target_duck < prev_duck { 30.0 } else { 150.0 };
+        let alpha = 1.0 - (-dt_ms / tau_ms).exp();
+        let next_duck = prev_duck + (target_duck - prev_duck) * alpha;
+        self.duck_gain = next_duck;
+        let inv_len = if out_48k.is_empty() {
+            0.0
+        } else {
+            1.0 / out_48k.len() as f32
+        };
 
         for p in self.peers.values_mut() {
-            if p.pcm_queue.is_empty() {
+            if p.pcm_queue.is_empty() && p.last_sample.abs() < 1e-4 {
                 continue;
             }
-            let duck = if p.is_priority { 1.0 } else { current_duck };
-            let gain = p.volume * duck * master_gain;
-            for sample in out_48k.iter_mut() {
-                if let Some(v) = p.pcm_queue.pop_front() {
-                    *sample += v * gain;
+            let base_gain = p.volume * master_gain;
+            for (i, sample) in out_48k.iter_mut().enumerate() {
+                let duck = if p.is_priority {
+                    1.0
                 } else {
+                    prev_duck + (next_duck - prev_duck) * (i as f32 * inv_len)
+                };
+                if let Some(v) = p.pcm_queue.pop_front() {
+                    let s = v * base_gain * duck;
+                    *sample += s;
+                    p.last_sample = s;
+                } else if p.last_sample.abs() > 1e-4 {
+                    // Smooth ~3ms exponential fade-out on jitter underrun to avoid clicks
+                    p.last_sample *= 0.96;
+                    *sample += p.last_sample;
+                } else {
+                    p.last_sample = 0.0;
                     break;
                 }
             }
@@ -295,6 +338,7 @@ pub struct VoiceEngine {
     my_peer_id: String,
     on_tx: Arc<dyn Fn(Bytes) + Send + Sync + 'static>,
     settings: Arc<Mutex<AudioSettings>>,
+    decoders: Mutex<HashMap<(u32, u8), PeerDecoderEntry>>,
     mixer: Arc<Mutex<MixerState>>,
     speaking: Arc<AtomicBool>,
     mic_level_bits: Arc<AtomicU32>,
@@ -312,7 +356,7 @@ impl VoiceEngine {
     where
         F: Fn(Bytes) + Send + Sync + 'static,
     {
-        let settings = Arc::new(Mutex::new(initial));
+        let settings = Arc::new(Mutex::new(sanitize_settings(initial)));
         let mixer = Arc::new(Mutex::new(MixerState::new()));
         let speaking = Arc::new(AtomicBool::new(false));
         let mic_level_bits = Arc::new(AtomicU32::new(0));
@@ -323,6 +367,7 @@ impl VoiceEngine {
             my_peer_id,
             on_tx,
             settings,
+            decoders: Mutex::new(HashMap::new()),
             mixer,
             speaking,
             mic_level_bits,
@@ -341,6 +386,7 @@ impl VoiceEngine {
     }
 
     pub fn update_settings(&self, next: AudioSettings) {
+        let next = sanitize_settings(next);
         let (in_changed, out_changed) = {
             let Ok(mut g) = self.settings.lock() else {
                 return;
@@ -364,7 +410,7 @@ impl VoiceEngine {
 
     pub fn set_peer_volume(&self, peer_id: &str, volume: f32) {
         let short = short_peer_id(peer_id);
-        let clamped = volume.clamp(0.0, 2.0);
+        let clamped = sanitize_f32(volume, 0.0, 2.0, 1.0);
         if let Ok(mut m) = self.mixer.lock() {
             m.peer_volumes.insert(short, clamped);
             for ((sid, _), p) in m.peers.iter_mut() {
@@ -377,6 +423,9 @@ impl VoiceEngine {
 
     pub fn remove_peer(&self, peer_id: &str) {
         let short = short_peer_id(peer_id);
+        if let Ok(mut d) = self.decoders.lock() {
+            d.retain(|(sid, _), _| *sid != short);
+        }
         if let Ok(mut m) = self.mixer.lock() {
             m.peers.retain(|(sid, _), _| *sid != short);
             m.peer_volumes.remove(&short);
@@ -384,14 +433,80 @@ impl VoiceEngine {
     }
 
     pub fn push_remote_datagram(&self, raw: &[u8]) {
-        if let Ok((hdr, payload)) = VoicePacketHeader::decode(raw) {
-            if matches!(
-                hdr.kind,
-                DatagramKind::VoiceOpus | DatagramKind::ScreenAudioOpus
-            ) {
-                if let Ok(mut m) = self.mixer.lock() {
-                    m.push_opus(hdr, payload);
+        let Ok((hdr, payload)) = VoicePacketHeader::decode(raw) else {
+            return;
+        };
+        if !matches!(
+            hdr.kind,
+            DatagramKind::VoiceOpus | DatagramKind::ScreenAudioOpus
+        ) {
+            return;
+        }
+        let now = Instant::now();
+        let key = (hdr.sender_short, hdr.kind as u8);
+        let mut pcm_out = [0f32; OPUS_FRAME * 2];
+        let mut total_samples = 0usize;
+
+        // Decode Opus under `decoders` mutex (NOT `mixer` mutex) so WASAPI RT thread never stalls
+        {
+            let Ok(mut decs) = self.decoders.lock() else {
+                return;
+            };
+            if decs.len() > 64 {
+                decs.retain(|_, p| now.duration_since(p.last_packet_at) < Duration::from_secs(30));
+            }
+            if !decs.contains_key(&key) && decs.len() >= 64 {
+                return;
+            }
+            let entry = match decs.entry(key) {
+                std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
+                std::collections::hash_map::Entry::Vacant(v) => {
+                    let Ok(s) = PeerDecoderEntry::new() else {
+                        return;
+                    };
+                    v.insert(s)
                 }
+            };
+
+            if let Some(prev) = entry.last_seq {
+                let stale = now.duration_since(entry.last_packet_at) > Duration::from_secs(2);
+                if !stale {
+                    let delta = hdr.seq.wrapping_sub(prev);
+                    if delta == 0 || delta > 1000 {
+                        return;
+                    }
+                    if delta == 2 {
+                        let fec_res = if !payload.is_empty() {
+                            entry.decoder.decode_float(payload, &mut pcm_out[..OPUS_FRAME], true)
+                        } else {
+                            entry.decoder.decode_float(&[], &mut pcm_out[..OPUS_FRAME], false)
+                        };
+                        if let Ok(samples) = fec_res {
+                            total_samples = samples;
+                        }
+                    }
+                }
+            }
+            entry.last_packet_at = now;
+            entry.last_seq = Some(hdr.seq);
+
+            let res = if payload.is_empty() {
+                entry
+                    .decoder
+                    .decode_float(&[], &mut pcm_out[total_samples..total_samples + OPUS_FRAME], false)
+            } else {
+                entry
+                    .decoder
+                    .decode_float(payload, &mut pcm_out[total_samples..total_samples + OPUS_FRAME], false)
+            };
+            if let Ok(samples) = res {
+                total_samples += samples;
+            }
+        }
+
+        if total_samples > 0 {
+            if let Ok(mut m) = self.mixer.lock() {
+                m.push_pcm(hdr, &pcm_out[..total_samples], now);
             }
         }
     }
@@ -463,22 +578,34 @@ impl VoiceEngine {
 
         let mut cached_settings = settings
             .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default();
+            .map(|g| InputSettingsSnap::from(&*g))
+            .unwrap_or_else(|_| InputSettingsSnap::from(&AudioSettings::default()));
+        let mut rn_chunk = [0f32; RNNOISE_FRAME];
+        let mut opus_chunk = [0f32; OPUS_FRAME];
 
         let mut process_mono_f32 = move |mono: &[f32]| {
             if let Ok(g) = settings.try_lock() {
-                cached_settings = g.clone();
+                cached_settings = InputSettingsSnap::from(&*g);
             }
-            let s = &cached_settings;
+            let s = cached_settings;
 
             if in_rate == VOICE_SAMPLE_RATE {
                 for &v in mono {
-                    rn_buf.push(v * s.input_gain);
+                    let clean = if v.is_finite() {
+                        soft_limit(v * s.input_gain)
+                    } else {
+                        0.0
+                    };
+                    rn_buf.push(clean);
                 }
             } else {
                 for &v in mono {
-                    resample_accum.push(v * s.input_gain);
+                    let clean = if v.is_finite() {
+                        soft_limit(v * s.input_gain)
+                    } else {
+                        0.0
+                    };
+                    resample_accum.push(clean);
                 }
                 while (resample_pos as usize) + 1 < resample_accum.len() {
                     let i = resample_pos as usize;
@@ -495,12 +622,13 @@ impl VoiceEngine {
             }
 
             while rn_buf.len() >= RNNOISE_FRAME {
-                let chunk: Vec<f32> = rn_buf.drain(..RNNOISE_FRAME).collect();
+                rn_chunk.copy_from_slice(&rn_buf[..RNNOISE_FRAME]);
+                rn_buf.drain(..RNNOISE_FRAME);
                 // Always advance timestamp to stay aligned with real time during silence/DTX
                 ts_samples = ts_samples.wrapping_add(RNNOISE_FRAME as u32);
 
                 let mut peak = 0f32;
-                for &v in &chunk {
+                for &v in &rn_chunk {
                     let a = v.abs();
                     if a > peak {
                         peak = a;
@@ -511,25 +639,32 @@ impl VoiceEngine {
                 let (processed, vad_prob) = if s.noise_suppression {
                     let mut input_i16_scale = [0f32; RNNOISE_FRAME];
                     let mut output_i16_scale = [0f32; RNNOISE_FRAME];
-                    for (dst, &src) in input_i16_scale.iter_mut().zip(&chunk) {
+                    for (dst, &src) in input_i16_scale.iter_mut().zip(&rn_chunk) {
                         *dst = (src * 32767.0).clamp(-32768.0, 32767.0);
                     }
-                    let vad = denoiser.process_frame(&mut output_i16_scale, &input_i16_scale);
+                    let vad_raw = denoiser.process_frame(&mut output_i16_scale, &input_i16_scale);
+                    let vad = if vad_raw.is_finite() { vad_raw.clamp(0.0, 1.0) } else { 0.0 };
                     let mut out_norm = [0f32; RNNOISE_FRAME];
                     for (dst, &src) in out_norm.iter_mut().zip(&output_i16_scale) {
-                        *dst = (src / 32767.0).clamp(-1.0, 1.0);
+                        *dst = if src.is_finite() {
+                            (src / 32767.0).clamp(-1.0, 1.0)
+                        } else {
+                            0.0
+                        };
                     }
                     (out_norm, vad)
                 } else {
                     let mut out_norm = [0f32; RNNOISE_FRAME];
-                    out_norm.copy_from_slice(&chunk);
+                    out_norm.copy_from_slice(&rn_chunk);
                     let vad = (peak / 0.12).min(1.0);
                     (out_norm, vad)
                 };
 
                 let voice_open = if s.muted || s.deafened {
+                    hang_frames = 0;
                     false
                 } else if s.ptt_mode {
+                    hang_frames = 0;
                     s.ptt_active
                 } else if vad_prob >= s.vad_threshold {
                     hang_frames = 24;
@@ -557,8 +692,9 @@ impl VoiceEngine {
                 }
 
                 while opus_buf.len() >= OPUS_FRAME {
-                    let frame: Vec<f32> = opus_buf.drain(..OPUS_FRAME).collect();
-                    if let Ok(len) = encoder.encode_float(&frame, &mut opus_out) {
+                    opus_chunk.copy_from_slice(&opus_buf[..OPUS_FRAME]);
+                    opus_buf.drain(..OPUS_FRAME);
+                    if let Ok(len) = encoder.encode_float(&opus_chunk, &mut opus_out) {
                         let hdr = VoicePacketHeader {
                             kind: DatagramKind::VoiceOpus,
                             sender_short,
@@ -597,6 +733,35 @@ impl VoiceEngine {
                     mono_tmp.clear();
                     for frame in data.chunks(in_channels) {
                         let sum: f32 = frame.iter().map(|&v| v as f32 / 32768.0).sum();
+                        mono_tmp.push(sum / in_channels as f32);
+                    }
+                    process_mono_f32(&mono_tmp);
+                },
+                |err| warn!("Audio input error: {err}"),
+                None,
+            )?,
+            SampleFormat::I32 => device.build_input_stream(
+                stream_cfg,
+                move |data: &[i32], _| {
+                    mono_tmp.clear();
+                    for frame in data.chunks(in_channels) {
+                        let sum: f32 = frame.iter().map(|&v| v as f32 / 2147483648.0).sum();
+                        mono_tmp.push(sum / in_channels as f32);
+                    }
+                    process_mono_f32(&mono_tmp);
+                },
+                |err| warn!("Audio input error: {err}"),
+                None,
+            )?,
+            SampleFormat::U16 => device.build_input_stream(
+                stream_cfg,
+                move |data: &[u16], _| {
+                    mono_tmp.clear();
+                    for frame in data.chunks(in_channels) {
+                        let sum: f32 = frame
+                            .iter()
+                            .map(|&v| (v as f32 - 32768.0) / 32768.0)
+                            .sum();
                         mono_tmp.push(sum / in_channels as f32);
                     }
                     process_mono_f32(&mono_tmp);
@@ -735,6 +900,36 @@ impl VoiceEngine {
                     render_mono(frames, &mut mono_out);
                     for (f, &s) in mono_out.iter().enumerate() {
                         let q = (s.clamp(-1.0, 1.0) * 32767.0) as i16;
+                        for ch in 0..out_channels {
+                            data[f * out_channels + ch] = q;
+                        }
+                    }
+                },
+                |err| warn!("Audio output error: {err}"),
+                None,
+            )?,
+            SampleFormat::I32 => device.build_output_stream(
+                stream_cfg,
+                move |data: &mut [i32], _| {
+                    let frames = data.len() / out_channels;
+                    render_mono(frames, &mut mono_out);
+                    for (f, &s) in mono_out.iter().enumerate() {
+                        let q = (s.clamp(-1.0, 1.0) * 2147483647.0) as i32;
+                        for ch in 0..out_channels {
+                            data[f * out_channels + ch] = q;
+                        }
+                    }
+                },
+                |err| warn!("Audio output error: {err}"),
+                None,
+            )?,
+            SampleFormat::U16 => device.build_output_stream(
+                stream_cfg,
+                move |data: &mut [u16], _| {
+                    let frames = data.len() / out_channels;
+                    render_mono(frames, &mut mono_out);
+                    for (f, &s) in mono_out.iter().enumerate() {
+                        let q = ((s.clamp(-1.0, 1.0) * 32767.0) + 32768.0).clamp(0.0, 65535.0) as u16;
                         for ch in 0..out_channels {
                             data[f * out_channels + ch] = q;
                         }

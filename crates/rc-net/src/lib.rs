@@ -11,12 +11,14 @@ use iroh::{Endpoint, EndpointAddr};
 use rc_crypto::{ct_eq_32, RoomKey};
 use rc_protocol::{
     decode_control, encode_control, ChatAttachment, ChatMessage, ControlMsg, PeerInfo, StreamMeta,
-    VideoFrameHeader, CORDEX_ALPN, MAX_CHAT_LEN, MAX_CONTROL_FRAME_BYTES, MAX_NICK_LEN,
+    VideoFrameHeader, CORDEX_ALPN, MAX_ATTACHMENT_B64_BYTES, MAX_CHAT_LEN, MAX_CONTROL_FRAME_BYTES,
+    MAX_NICK_LEN, MAX_VIDEO_FRAME_BYTES,
 };
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{broadcast, mpsc, RwLock};
 use tracing::{debug, info, warn};
+use zeroize::{Zeroize, Zeroizing};
 
 /// Compact invite ticket encoded as `CDX-<base64url>` so friends can
 /// paste a single string and connect via P2P QUIC without any server setup.
@@ -37,10 +39,16 @@ impl std::fmt::Debug for RoomTicket {
     }
 }
 
+impl Drop for RoomTicket {
+    fn drop(&mut self) {
+        self.room_key_b64.zeroize();
+    }
+}
+
 impl RoomTicket {
     pub fn encode(&self) -> Result<String> {
-        let json = serde_json::to_vec(self)?;
-        Ok(format!("CDX-{}", URL_SAFE_NO_PAD.encode(json)))
+        let json = Zeroizing::new(serde_json::to_vec(self)?);
+        Ok(format!("CDX-{}", URL_SAFE_NO_PAD.encode(&*json)))
     }
 
     pub fn decode(code: &str) -> Result<Self> {
@@ -51,9 +59,11 @@ impl RoomTicket {
         let body = trimmed
             .strip_prefix("CDX-")
             .ok_or_else(|| anyhow!("Неверный формат кода комнаты (ожидается CDX-...)"))?;
-        let raw = URL_SAFE_NO_PAD
-            .decode(body)
-            .context("Не удалось декодировать код комнаты")?;
+        let raw = Zeroizing::new(
+            URL_SAFE_NO_PAD
+                .decode(body)
+                .context("Не удалось декодировать код комнаты")?,
+        );
         let mut ticket: Self = serde_json::from_slice(&raw).context("Повреждённый код комнаты")?;
         ticket.room_name = ticket.room_name.trim().chars().take(64).collect();
         if ticket.room_name.is_empty() {
@@ -66,7 +76,7 @@ impl RoomTicket {
 }
 
 /// High-level events emitted to the UI / audio / video engines.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum NetEvent {
     Connected {
         room_name: String,
@@ -95,6 +105,54 @@ pub enum NetEvent {
         data: Bytes,
     },
     Disconnected { reason: String },
+}
+
+impl std::fmt::Debug for NetEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Connected {
+                room_name,
+                my_peer_id,
+                is_host,
+                peers,
+                messages,
+                ..
+            } => f
+                .debug_struct("Connected")
+                .field("room_name", room_name)
+                .field("my_peer_id", my_peer_id)
+                .field("invite_code", &"<redacted>")
+                .field("is_host", is_host)
+                .field("peers_len", &peers.len())
+                .field("messages_len", &messages.len())
+                .finish(),
+            Self::PeerJoined(p) => f.debug_tuple("PeerJoined").field(&p.peer_id).finish(),
+            Self::PeerUpdated(p) => f.debug_tuple("PeerUpdated").field(&p.peer_id).finish(),
+            Self::PeerLeft { peer_id } => f.debug_struct("PeerLeft").field("peer_id", peer_id).finish(),
+            Self::ChatMessage(m) => f.debug_tuple("ChatMessage").field(&m.id).finish(),
+            Self::StreamAnnounced { peer_id, meta } => f
+                .debug_struct("StreamAnnounced")
+                .field("peer_id", peer_id)
+                .field("active", &meta.is_some())
+                .finish(),
+            Self::ViewerCountChanged { count } => {
+                f.debug_struct("ViewerCountChanged").field("count", count).finish()
+            }
+            Self::VoiceDatagram { sender_id, payload } => f
+                .debug_struct("VoiceDatagram")
+                .field("sender_id", sender_id)
+                .field("len", &payload.len())
+                .finish(),
+            Self::VideoFrame { sender_id, header, .. } => f
+                .debug_struct("VideoFrame")
+                .field("sender_id", sender_id)
+                .field("frame_id", &header.frame_id)
+                .finish(),
+            Self::Disconnected { reason } => {
+                f.debug_struct("Disconnected").field("reason", reason).finish()
+            }
+        }
+    }
 }
 
 /// Commands sent from UI/audio/video to the active P2P session.
@@ -141,7 +199,6 @@ const MAX_PEERS: usize = 32;
 const MAX_HELLO_BYTES: usize = 4096;
 const MAX_HISTORY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_VIDEO_QUEUE_BYTES: usize = 8 * 1024 * 1024;
-const MAX_ATTACHMENT_B64_BYTES: usize = 22 * 1024 * 1024;
 const AAD_CONTROL: &[u8] = b"cordex:ctrl:v1";
 const AAD_VOICE: &[u8] = b"cordex:voice:v1";
 const AAD_VIDEO: &[u8] = b"cordex:video:v1";
@@ -232,14 +289,14 @@ fn decode_video_header(buf: &[u8]) -> Result<VideoFrameHeader> {
     use bincode::Options;
     Ok(bincode::DefaultOptions::new()
         .with_fixint_encoding()
-        .allow_trailing_bytes()
+        .reject_trailing_bytes()
         .with_limit(1024)
         .deserialize(buf)?)
 }
 
 /// Active room handle returned to the caller.
 pub struct RoomHandle {
-    pub cmd_tx: mpsc::UnboundedSender<NetCommand>,
+    pub cmd_tx: mpsc::Sender<NetCommand>,
     pub event_rx: broadcast::Receiver<NetEvent>,
     pub invite_code: String,
     pub my_peer_id: String,
@@ -296,6 +353,22 @@ impl VideoQueue {
                 g.queued_bytes += frame.len();
                 g.frames.push_back((false, frame));
             }
+        }
+        self.notify.notify_one();
+    }
+
+    /// Push a cached keyframe for instant initial paint while keeping `drop_until_key = true`
+    /// so subsequent live delta frames referencing skipped P-frames are ignored until the next real keyframe.
+    fn push_cached_keyframe(&self, frame: Bytes) {
+        {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if g.closed {
+                return;
+            }
+            g.frames.clear();
+            g.queued_bytes = frame.len();
+            g.drop_until_key = true;
+            g.frames.push_back((true, frame));
         }
         self.notify.notify_one();
     }
@@ -409,7 +482,7 @@ pub async fn host_room(room_name: String, nickname: String) -> Result<RoomHandle
     }));
 
     let (event_tx, event_rx) = broadcast::channel(512);
-    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<NetCommand>();
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<NetCommand>(256);
 
     let _ = event_tx.send(NetEvent::Connected {
         room_name: room_name.clone(),
@@ -555,22 +628,54 @@ pub async fn host_room(room_name: String, nickname: String) -> Result<RoomHandle
                     });
                 }
                 NetCommand::SubscribeStream { streamer_id, watch } => {
+                    if streamer_id == host_id {
+                        continue;
+                    }
                     let mut guard = cmd_state.write().await;
                     if !guard.streams.contains_key(&streamer_id) {
                         continue;
                     }
                     let set = guard.watchers.entry(streamer_id.clone()).or_default();
-                    if watch {
-                        set.insert(host_id.clone());
+                    let changed = if watch {
+                        set.insert(host_id.clone())
                     } else {
-                        set.remove(&host_id);
-                    }
+                        set.remove(&host_id)
+                    };
                     let count = set.len() as u32;
                     if count == 0 {
                         guard.watchers.remove(&streamer_id);
                     }
-                    if let Some(streamer) = guard.clients.get(&streamer_id) {
-                        let _ = streamer.ctrl_tx.try_send(ControlMsg::StreamViewerCount { count });
+                    if watch {
+                        let cached = guard
+                            .last_keyframes
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get(&streamer_id)
+                            .cloned();
+                        if let Some(raw_kf) = cached {
+                            if let Ok(plain) = guard.room_key.open_aad(AAD_VIDEO, &raw_kf) {
+                                if plain.len() >= 4 {
+                                    let hlen = u32::from_le_bytes(plain[0..4].try_into().unwrap()) as usize;
+                                    if hlen <= 1024 && hlen <= plain.len() - 4 {
+                                        if let Ok(header) = decode_video_header(&plain[4..4 + hlen]) {
+                                            if header.payload_len as usize == plain.len() - 4 - hlen {
+                                                let data = Bytes::copy_from_slice(&plain[4 + hlen..]);
+                                                let _ = cmd_events.send(NetEvent::VideoFrame {
+                                                    sender_id: streamer_id.clone(),
+                                                    header,
+                                                    data,
+                                                });
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if changed {
+                        if let Some(streamer) = guard.clients.get(&streamer_id) {
+                            let _ = streamer.ctrl_tx.try_send(ControlMsg::StreamViewerCount { count });
+                        }
                     }
                 }
                 NetCommand::SendVoiceDatagram(payload) => {
@@ -592,52 +697,47 @@ pub async fn host_room(room_name: String, nickname: String) -> Result<RoomHandle
                                 .map(|p| p.in_voice && !p.deafened)
                                 .unwrap_or(false)
                             {
-                                let _ = c.conn.send_datagram(bytes.clone());
+                                if c.conn.max_datagram_size().map(|m| bytes.len() <= m).unwrap_or(true) {
+                                    let _ = c.conn.send_datagram(bytes.clone());
+                                }
                             }
                         }
                     }
                 }
                 NetCommand::SendVideoFrame { header, data } => {
                     let guard = cmd_state.read().await;
+                    if !guard.streams.contains_key(&host_id) {
+                        continue;
+                    }
                     let viewers = guard.watchers.get(&host_id);
-                    if let Some(set) = viewers {
-                        if set.is_empty() && !header.is_keyframe {
+                    let has_viewers = viewers.map(|s| !s.is_empty()).unwrap_or(false);
+                    if !has_viewers && !header.is_keyframe {
+                        continue;
+                    }
+                    let Ok(hdr_bytes) = bincode::serialize(&header) else {
+                        continue;
+                    };
+                    let mut frame_buf = Vec::with_capacity(4 + hdr_bytes.len() + data.len());
+                    frame_buf.extend_from_slice(&(hdr_bytes.len() as u32).to_le_bytes());
+                    frame_buf.extend_from_slice(&hdr_bytes);
+                    frame_buf.extend_from_slice(&data);
+                    if let Ok(sealed) = guard.room_key.seal_aad(AAD_VIDEO, &frame_buf) {
+                        if sealed.len() > MAX_VIDEO_FRAME_BYTES {
                             continue;
                         }
-                        let Ok(hdr_bytes) = bincode::serialize(&header) else {
-                            continue;
-                        };
-                        let mut frame_buf = Vec::with_capacity(4 + hdr_bytes.len() + data.len());
-                        frame_buf.extend_from_slice(&(hdr_bytes.len() as u32).to_le_bytes());
-                        frame_buf.extend_from_slice(&hdr_bytes);
-                        frame_buf.extend_from_slice(&data);
-                        if let Ok(sealed) = guard.room_key.seal_aad(AAD_VIDEO, &frame_buf) {
-                            let sealed_bytes = Bytes::from(sealed);
-                            if header.is_keyframe {
-                                guard
-                                    .last_keyframes
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .insert(host_id.clone(), sealed_bytes.clone());
-                            }
+                        let sealed_bytes = Bytes::from(sealed);
+                        if header.is_keyframe {
+                            guard
+                                .last_keyframes
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .insert(host_id.clone(), sealed_bytes.clone());
+                        }
+                        if let Some(set) = viewers {
                             for vid in set {
                                 if let Some(client) = guard.clients.get(vid) {
                                     client.video_q.push(header.is_keyframe, sealed_bytes.clone());
                                 }
-                            }
-                        }
-                    } else if header.is_keyframe {
-                        if let Ok(hdr_bytes) = bincode::serialize(&header) {
-                            let mut frame_buf = Vec::with_capacity(4 + hdr_bytes.len() + data.len());
-                            frame_buf.extend_from_slice(&(hdr_bytes.len() as u32).to_le_bytes());
-                            frame_buf.extend_from_slice(&hdr_bytes);
-                            frame_buf.extend_from_slice(&data);
-                            if let Ok(sealed) = guard.room_key.seal_aad(AAD_VIDEO, &frame_buf) {
-                                guard
-                                    .last_keyframes
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .insert(host_id.clone(), Bytes::from(sealed));
                             }
                         }
                     }
@@ -696,14 +796,19 @@ async fn handle_incoming_peer(
     };
 
     if !ct_eq_32(&commitment, &room_key.handshake_commitment()) {
-        let _ = write_frame(
-            &mut send,
-            &room_key,
-            &ControlMsg::Reject {
-                reason: "Неверный ключ комнаты".into(),
-            },
+        drop(handshake_permit);
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            write_frame(
+                &mut send,
+                &room_key,
+                &ControlMsg::Reject {
+                    reason: "Неверный ключ комнаты".into(),
+                },
+            ),
         )
         .await;
+        let _ = send.finish();
         conn.close(2u32.into(), b"bad key");
         return Err(anyhow!("Bad room key from {peer_id}"));
     }
@@ -725,40 +830,75 @@ async fn handle_incoming_peer(
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<ControlMsg>(256);
     let video_q = VideoQueue::new();
 
-    let (my_conn_id, welcome, active_streams) = {
+    let (my_conn_id, welcome, was_replaced) = {
         let mut guard = state.write().await;
         if guard.clients.len() >= MAX_PEERS && !guard.clients.contains_key(&peer_id) {
             drop(guard);
-            let _ = write_frame(
-                &mut send,
-                &room_key,
-                &ControlMsg::Reject {
-                    reason: "Комната переполнена".into(),
-                },
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                write_frame(
+                    &mut send,
+                    &room_key,
+                    &ControlMsg::Reject {
+                        reason: "Комната переполнена".into(),
+                    },
+                ),
             )
             .await;
+            let _ = send.finish();
             conn.close(3u32.into(), b"full");
             return Err(anyhow!("Room full"));
         }
         let cid = guard.next_conn_id;
         guard.next_conn_id += 1;
+        let mut replaced = false;
         if let Some(old) = guard.clients.remove(&peer_id) {
+            replaced = true;
             old.conn.close(4u32.into(), b"replaced");
-            guard.streams.remove(&peer_id);
+            let had_stream = guard.streams.remove(&peer_id).is_some();
             guard.watchers.remove(&peer_id);
             guard
                 .last_keyframes
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&peer_id);
-            for set in guard.watchers.values_mut() {
-                set.remove(&peer_id);
+            let mut affected_streamers = Vec::new();
+            for (sid, set) in guard.watchers.iter_mut() {
+                if set.remove(&peer_id) {
+                    affected_streamers.push((sid.clone(), set.len() as u32));
+                }
             }
             guard.watchers.retain(|_, s| !s.is_empty());
+            if had_stream {
+                for c in guard.clients.values() {
+                    let _ = c.ctrl_tx.try_send(ControlMsg::StreamAnnounce {
+                        peer_id: peer_id.clone(),
+                        meta: None,
+                    });
+                }
+                let _ = event_tx.send(NetEvent::StreamAnnounced {
+                    peer_id: peer_id.clone(),
+                    meta: None,
+                });
+            }
+            for (sid, count) in affected_streamers {
+                if sid == host_id {
+                    let _ = event_tx.send(NetEvent::ViewerCountChanged { count });
+                } else if let Some(s) = guard.clients.get(&sid) {
+                    let _ = s.ctrl_tx.try_send(ControlMsg::StreamViewerCount { count });
+                }
+            }
         }
         guard.peers.insert(peer_id.clone(), peer_info.clone());
         for c in guard.clients.values() {
             let _ = c.ctrl_tx.try_send(ControlMsg::PeerJoined(peer_info.clone()));
+        }
+        // Queue active streams BEFORE releasing guard so StreamAnnounce(None) cannot overtake them
+        for (sid, meta) in &guard.streams {
+            let _ = ctrl_tx.try_send(ControlMsg::StreamAnnounce {
+                peer_id: sid.clone(),
+                meta: Some(meta.clone()),
+            });
         }
         guard.clients.insert(
             peer_id.clone(),
@@ -769,18 +909,13 @@ async fn handle_incoming_peer(
                 video_q: video_q.clone(),
             },
         );
-        let streams_snap: Vec<(String, StreamMeta)> = guard
-            .streams
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
         let w = ControlMsg::Welcome {
             room_name: guard.room_name.clone(),
             your_peer_id: peer_id.clone(),
             peers: guard.peers.values().cloned().collect(),
             recent_messages: guard.messages.clone(),
         };
-        (cid, w, streams_snap)
+        (cid, w, replaced)
     };
     if let Err(e) = tokio::time::timeout(
         std::time::Duration::from_secs(5),
@@ -805,14 +940,13 @@ async fn handle_incoming_peer(
                     peer_id: peer_id.clone(),
                 });
             }
+            if was_replaced {
+                let _ = event_tx.send(NetEvent::PeerLeft {
+                    peer_id: peer_id.clone(),
+                });
+            }
         }
         return Err(e);
-    }
-    for (sid, meta) in active_streams {
-        let _ = ctrl_tx.try_send(ControlMsg::StreamAnnounce {
-            peer_id: sid,
-            meta: Some(meta),
-        });
     }
     let _ = event_tx.send(NetEvent::PeerJoined(peer_info));
 
@@ -821,21 +955,31 @@ async fn handle_incoming_peer(
     let vw_q = video_q.clone();
     let video_writer_task = tokio::spawn(async move {
         let mut uni: Option<iroh::endpoint::SendStream> = None;
-        while let Some((_is_key, frame)) = vw_q.pop().await {
-            if uni.is_none() {
-                match vw_conn.open_uni().await {
-                    Ok(s) => uni = Some(s),
-                    Err(_) => break,
+        while let Some((is_key, frame)) = vw_q.pop().await {
+            for attempt in 0..2 {
+                if uni.is_none() {
+                    match vw_conn.open_uni().await {
+                        Ok(s) => uni = Some(s),
+                        Err(_) => return,
+                    }
                 }
-            }
-            if let Some(s) = uni.as_mut() {
-                let len = frame.len() as u32;
-                if s.write_all(&len.to_le_bytes()).await.is_err()
-                    || s.write_all(&frame).await.is_err()
-                {
+                if let Some(s) = uni.as_mut() {
+                    let len = frame.len() as u32;
+                    let res = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                        s.write_all(&len.to_le_bytes()).await?;
+                        s.write_all(&frame).await
+                    })
+                    .await;
+                    if matches!(res, Ok(Ok(()))) {
+                        break;
+                    }
                     let _ = s.reset(0u32.into());
                     uni = None;
+                    if is_key && attempt == 0 {
+                        continue;
+                    }
                     vw_q.reset_until_keyframe();
+                    break;
                 }
             }
         }
@@ -846,7 +990,12 @@ async fn handle_incoming_peer(
     let w_conn = conn.clone();
     let writer_task = tokio::spawn(async move {
         while let Some(msg) = ctrl_rx.recv().await {
-            if write_frame(&mut send, &write_key, &msg).await.is_err() {
+            let res = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                write_frame(&mut send, &write_key, &msg),
+            )
+            .await;
+            if !matches!(res, Ok(Ok(()))) {
                 w_conn.close(0u32.into(), b"ctrl write err");
                 break;
             }
@@ -862,23 +1011,35 @@ async fn handle_incoming_peer(
     let dg_host_id = host_id.clone();
     let dg_key = room_key.clone();
     let datagram_task = tokio::spawn(async move {
+        let mut rl_window = std::time::Instant::now();
+        let mut rl_count: u32 = 0;
         while let Ok(raw) = dg_conn.read_datagram().await {
+            // Rate-limit voice datagrams (~75 pkt/s) to prevent Opus decode DoS
+            let now = std::time::Instant::now();
+            if now.duration_since(rl_window) >= std::time::Duration::from_secs(1) {
+                rl_window = now;
+                rl_count = 0;
+            }
+            rl_count += 1;
+            if rl_count > 75 {
+                continue;
+            }
             let guard = dg_state.read().await;
-            // Enforce voice channel membership + mute state
-            if !guard
-                .peers
-                .get(&dg_peer)
-                .map(|p| p.in_voice && !p.muted)
-                .unwrap_or(false)
-            {
+            let Some(sender_info) = guard.peers.get(&dg_peer) else {
+                continue;
+            };
+            if !sender_info.in_voice || sender_info.muted {
                 continue;
             }
             if let Ok(plain) = dg_key.open_aad(AAD_VOICE, &raw) {
-                // Anti-spoofing: verify voice packet sender_short matches authenticated peer
                 let Ok((hdr, _)) = rc_protocol::VoicePacketHeader::decode(&plain) else {
                     continue;
                 };
                 if hdr.sender_short != dg_peer_short {
+                    continue;
+                }
+                // Drop unauthorized priority speaker flag
+                if (hdr.flags & 1) != 0 && sender_info.priority == 0 {
                     continue;
                 }
                 if guard
@@ -900,7 +1061,14 @@ async fn handle_incoming_peer(
                             .map(|p| p.in_voice && !p.deafened)
                             .unwrap_or(false)
                     {
-                        let _ = client.conn.send_datagram(raw.clone());
+                        if client
+                            .conn
+                            .max_datagram_size()
+                            .map(|m| raw.len() <= m)
+                            .unwrap_or(true)
+                        {
+                            let _ = client.conn.send_datagram(raw.clone());
+                        }
                     }
                 }
             }
@@ -916,6 +1084,9 @@ async fn handle_incoming_peer(
     let vid_key = room_key.clone();
     let vid_host_id = host_id.clone();
     let video_task = tokio::spawn(async move {
+        let mut rl_window = std::time::Instant::now();
+        let mut rl_frames: u32 = 0;
+        let mut rl_keyframes: u32 = 0;
         while let Ok(mut uni) = vid_conn.accept_uni().await {
             let mut len_buf = [0u8; 4];
             loop {
@@ -923,10 +1094,7 @@ async fn handle_incoming_peer(
                     break;
                 }
                 let len = u32::from_le_bytes(len_buf) as usize;
-                if len == 0 || len > 4 * 1024 * 1024 {
-                    break;
-                }
-                if !vid_state.read().await.streams.contains_key(&vid_peer) {
+                if len == 0 || len > MAX_VIDEO_FRAME_BYTES {
                     break;
                 }
                 let mut raw = Vec::with_capacity(len.min(64 * 1024));
@@ -938,38 +1106,61 @@ async fn handle_incoming_peer(
                 if !matches!(read_res, Ok(Ok(_))) || raw.len() != len {
                     break;
                 }
-                let (host_watching, other_viewers): (bool, Vec<VideoQueue>) = {
+                // Rate-limit incoming video frames (<=75 fps) to prevent CPU/IPC flood
+                let now = std::time::Instant::now();
+                if now.duration_since(rl_window) >= std::time::Duration::from_secs(1) {
+                    rl_window = now;
+                    rl_frames = 0;
+                    rl_keyframes = 0;
+                }
+                rl_frames += 1;
+                if rl_frames > 75 {
+                    continue;
+                }
+                // Do not break uni-stream if StreamAnnounce hasn't arrived yet (QUIC stream ordering)
+                let (is_streaming, host_watching, other_viewers): (bool, bool, Vec<VideoQueue>) = {
                     let guard = vid_state.read().await;
-                    if let Some(watchers) = guard.watchers.get(&vid_peer) {
+                    if !guard.streams.contains_key(&vid_peer) {
+                        (false, false, Vec::new())
+                    } else if let Some(watchers) = guard.watchers.get(&vid_peer) {
                         let hw = watchers.contains(&vid_host_id);
                         let others = watchers
                             .iter()
                             .filter(|w| *w != &vid_host_id && *w != &vid_peer)
                             .filter_map(|w| guard.clients.get(w).map(|c| c.video_q.clone()))
                             .collect();
-                        (hw, others)
+                        (true, hw, others)
                     } else {
-                        (false, Vec::new())
+                        (true, false, Vec::new())
                     }
                 };
+                if !is_streaming {
+                    continue;
+                }
                 let raw_bytes = Bytes::from(raw);
                 if let Ok(plain) = vid_key.open_aad(AAD_VIDEO, &raw_bytes) {
                     if plain.len() >= 4 {
                         let hlen = u32::from_le_bytes(plain[0..4].try_into().unwrap()) as usize;
-                        if hlen <= plain.len() - 4 {
+                        if hlen <= 1024 && hlen <= plain.len() - 4 {
                             if let Ok(header) = decode_video_header(&plain[4..4 + hlen]) {
-                                // Anti-spoofing: verify streamer_short matches authenticated peer
-                                if header.streamer_short != vid_peer_short {
+                                if header.streamer_short != vid_peer_short
+                                    || header.payload_len as usize != plain.len() - 4 - hlen
+                                {
                                     continue;
                                 }
                                 if header.is_keyframe {
-                                    vid_state
-                                        .read()
-                                        .await
-                                        .last_keyframes
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner())
-                                        .insert(vid_peer.clone(), raw_bytes.clone());
+                                    rl_keyframes += 1;
+                                    if rl_keyframes > 5 {
+                                        continue;
+                                    }
+                                    let guard = vid_state.read().await;
+                                    if guard.streams.contains_key(&vid_peer) {
+                                        guard
+                                            .last_keyframes
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .insert(vid_peer.clone(), raw_bytes.clone());
+                                    }
                                 }
                                 if !host_watching && other_viewers.is_empty() {
                                     continue;
@@ -993,8 +1184,30 @@ async fn handle_incoming_peer(
         }
     });
 
-    // Control reader loop
+    // Control reader loop (with per-peer rate limiting & conn_id verification)
+    let mut ctrl_window = std::time::Instant::now();
+    let mut ctrl_count: u32 = 0;
+    let mut att_last = std::time::Instant::now() - std::time::Duration::from_secs(10);
     while let Ok(msg) = read_frame(&mut recv, &room_key).await {
+        let now = std::time::Instant::now();
+        if now.duration_since(ctrl_window) >= std::time::Duration::from_secs(1) {
+            ctrl_window = now;
+            ctrl_count = 0;
+        }
+        ctrl_count += 1;
+        if ctrl_count > 30 {
+            continue;
+        }
+        if !state
+            .read()
+            .await
+            .clients
+            .get(&peer_id)
+            .map(|c| c.conn_id == my_conn_id)
+            .unwrap_or(false)
+        {
+            break;
+        }
         match msg {
             ControlMsg::ChatSend {
                 text,
@@ -1002,6 +1215,12 @@ async fn handle_incoming_peer(
                 reply_to,
                 attachment,
             } => {
+                if attachment.is_some() {
+                    if now.duration_since(att_last) < std::time::Duration::from_millis(800) {
+                        continue;
+                    }
+                    att_last = now;
+                }
                 if !validate_attachment(&attachment) {
                     continue;
                 }
@@ -1125,9 +1344,10 @@ async fn handle_incoming_peer(
                         .get(&streamer_id)
                         .cloned();
                     if let Some(viewer) = guard.clients.get(&peer_id) {
-                        viewer.video_q.reset_until_keyframe();
                         if let Some(kf) = cached_kf {
-                            viewer.video_q.push(true, kf);
+                            viewer.video_q.push_cached_keyframe(kf);
+                        } else {
+                            viewer.video_q.reset_until_keyframe();
                         }
                     }
                 }
@@ -1256,7 +1476,7 @@ pub async fn join_room(invite_code: String, nickname: String) -> Result<RoomHand
         }
     };
 
-    let (room_name, my_peer_id, peers, recent_messages) = match resp {
+    let (room_name, my_peer_id, mut peers, mut recent_messages) = match resp {
         ControlMsg::Welcome {
             room_name,
             your_peer_id,
@@ -1275,8 +1495,16 @@ pub async fn join_room(invite_code: String, nickname: String) -> Result<RoomHand
         }
     };
 
+    // Enforce client-side bounds against malicious host Welcome payloads
+    peers.truncate(MAX_PEERS + 1);
+    for p in &mut peers {
+        p.nickname = sanitize_nick(&p.nickname);
+    }
+    recent_messages.retain(|m| validate_attachment(&m.attachment));
+    prune_history_attachments(&mut recent_messages);
+
     let (event_tx, event_rx) = broadcast::channel(512);
-    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<NetCommand>();
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<NetCommand>(256);
 
     let short_to_peer: Arc<RwLock<HashMap<u32, String>>> = Arc::new(RwLock::new(
         peers
@@ -1302,14 +1530,17 @@ pub async fn join_room(invite_code: String, nickname: String) -> Result<RoomHand
     let r_task = tokio::spawn(async move {
         while let Ok(msg) = read_frame(&mut recv, &r_key).await {
             match msg {
-                ControlMsg::PeerJoined(p) => {
-                    r_map
-                        .write()
-                        .await
-                        .insert(rc_protocol::short_peer_id(&p.peer_id), p.peer_id.clone());
-                    let _ = r_events.send(NetEvent::PeerJoined(p));
+                ControlMsg::PeerJoined(mut p) => {
+                    p.nickname = sanitize_nick(&p.nickname);
+                    let mut map = r_map.write().await;
+                    if map.len() < MAX_PEERS * 2 || map.contains_key(&rc_protocol::short_peer_id(&p.peer_id)) {
+                        map.insert(rc_protocol::short_peer_id(&p.peer_id), p.peer_id.clone());
+                        drop(map);
+                        let _ = r_events.send(NetEvent::PeerJoined(p));
+                    }
                 }
-                ControlMsg::PeerUpdate(p) => {
+                ControlMsg::PeerUpdate(mut p) => {
+                    p.nickname = sanitize_nick(&p.nickname);
                     let _ = r_events.send(NetEvent::PeerUpdated(p));
                 }
                 ControlMsg::PeerLeft { peer_id } => {
@@ -1319,20 +1550,25 @@ pub async fn join_room(invite_code: String, nickname: String) -> Result<RoomHand
                         .remove(&rc_protocol::short_peer_id(&peer_id));
                     let _ = r_events.send(NetEvent::PeerLeft { peer_id });
                 }
-                ControlMsg::ChatBroadcast(m) => {
+                ControlMsg::ChatBroadcast(mut m) => {
+                    if !validate_attachment(&m.attachment) {
+                        continue;
+                    }
                     // Drop foreign DMs not addressed to or sent by us
                     if let Some(ref target) = m.target_peer_id {
                         if target != &r_my_id && m.sender_id != r_my_id {
                             continue;
                         }
                     }
+                    m.text = m.text.chars().take(MAX_CHAT_LEN).collect();
                     let _ = r_events.send(NetEvent::ChatMessage(m));
                 }
                 ControlMsg::StreamAnnounce { peer_id, meta } => {
-                    r_map
-                        .write()
-                        .await
-                        .insert(rc_protocol::short_peer_id(&peer_id), peer_id.clone());
+                    let mut map = r_map.write().await;
+                    if map.len() < MAX_PEERS * 2 || map.contains_key(&rc_protocol::short_peer_id(&peer_id)) {
+                        map.insert(rc_protocol::short_peer_id(&peer_id), peer_id.clone());
+                    }
+                    drop(map);
                     let _ = r_events.send(NetEvent::StreamAnnounced { peer_id, meta });
                 }
                 ControlMsg::StreamViewerCount { count } => {
@@ -1374,7 +1610,7 @@ pub async fn join_room(invite_code: String, nickname: String) -> Result<RoomHand
                     break;
                 }
                 let len = u32::from_le_bytes(len_buf) as usize;
-                if len == 0 || len > 4 * 1024 * 1024 {
+                if len == 0 || len > MAX_VIDEO_FRAME_BYTES {
                     break;
                 }
                 let mut raw = Vec::with_capacity(len.min(64 * 1024));
@@ -1389,8 +1625,11 @@ pub async fn join_room(invite_code: String, nickname: String) -> Result<RoomHand
                 if let Ok(plain) = v_key.open_aad(AAD_VIDEO, &raw) {
                     if plain.len() >= 4 {
                         let hlen = u32::from_le_bytes(plain[0..4].try_into().unwrap()) as usize;
-                        if hlen <= plain.len() - 4 {
+                        if hlen <= 1024 && hlen <= plain.len() - 4 {
                             if let Ok(header) = decode_video_header(&plain[4..4 + hlen]) {
+                                if header.payload_len as usize != plain.len() - 4 - hlen {
+                                    continue;
+                                }
                                 let sender_id = v_map
                                     .read()
                                     .await
@@ -1417,33 +1656,50 @@ pub async fn join_room(invite_code: String, nickname: String) -> Result<RoomHand
     let vw_q = vid_q.clone();
     let vw_task = tokio::spawn(async move {
         let mut uni: Option<iroh::endpoint::SendStream> = None;
-        while let Some((_is_key, frame)) = vw_q.pop().await {
-            if uni.is_none() {
-                match vw_conn.open_uni().await {
-                    Ok(s) => uni = Some(s),
-                    Err(_) => break,
+        while let Some((is_key, frame)) = vw_q.pop().await {
+            for attempt in 0..2 {
+                if uni.is_none() {
+                    match vw_conn.open_uni().await {
+                        Ok(s) => uni = Some(s),
+                        Err(_) => return,
+                    }
                 }
-            }
-            if let Some(s) = uni.as_mut() {
-                let len = frame.len() as u32;
-                if s.write_all(&len.to_le_bytes()).await.is_err()
-                    || s.write_all(&frame).await.is_err()
-                {
+                if let Some(s) = uni.as_mut() {
+                    let len = frame.len() as u32;
+                    let res = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                        s.write_all(&len.to_le_bytes()).await?;
+                        s.write_all(&frame).await
+                    })
+                    .await;
+                    if matches!(res, Ok(Ok(()))) {
+                        break;
+                    }
                     let _ = s.reset(0u32.into());
                     uni = None;
+                    if is_key && attempt == 0 {
+                        continue;
+                    }
                     vw_q.reset_until_keyframe();
+                    break;
                 }
             }
         }
     });
 
-    // Command writer
+    // Command writer (exits immediately on host disconnect so Endpoint/tasks never leak)
     let w_conn = conn.clone();
     let w_ep = endpoint.clone();
     let w_key = room_key.clone();
     let my_id_clone = my_peer_id.clone();
     tokio::spawn(async move {
-        while let Some(cmd) = cmd_rx.recv().await {
+        loop {
+            let cmd = tokio::select! {
+                _ = w_conn.closed() => break,
+                c = cmd_rx.recv() => match c {
+                    Some(c) => c,
+                    None => break,
+                }
+            };
             match cmd {
                 NetCommand::Disconnect => {
                     break;
@@ -1454,7 +1710,7 @@ pub async fn join_room(invite_code: String, nickname: String) -> Result<RoomHand
                     reply_to,
                     attachment,
                 } => {
-                    let _ = write_frame(
+                    if write_frame(
                         &mut send,
                         &w_key,
                         &ControlMsg::ChatSend {
@@ -1464,7 +1720,11 @@ pub async fn join_room(invite_code: String, nickname: String) -> Result<RoomHand
                             attachment,
                         },
                     )
-                    .await;
+                    .await
+                    .is_err()
+                    {
+                        break;
+                    }
                 }
                 NetCommand::UpdateSelfState {
                     in_voice,
@@ -1485,10 +1745,15 @@ pub async fn join_room(invite_code: String, nickname: String) -> Result<RoomHand
                         priority,
                         rtt_ms: 0,
                     };
-                    let _ = write_frame(&mut send, &w_key, &ControlMsg::PeerUpdate(info)).await;
+                    if write_frame(&mut send, &w_key, &ControlMsg::PeerUpdate(info))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
                 }
                 NetCommand::AnnounceStream(meta) => {
-                    let _ = write_frame(
+                    if write_frame(
                         &mut send,
                         &w_key,
                         &ControlMsg::StreamAnnounce {
@@ -1496,19 +1761,29 @@ pub async fn join_room(invite_code: String, nickname: String) -> Result<RoomHand
                             meta,
                         },
                     )
-                    .await;
+                    .await
+                    .is_err()
+                    {
+                        break;
+                    }
                 }
                 NetCommand::SubscribeStream { streamer_id, watch } => {
-                    let _ = write_frame(
+                    if write_frame(
                         &mut send,
                         &w_key,
                         &ControlMsg::StreamSubscribe { streamer_id, watch },
                     )
-                    .await;
+                    .await
+                    .is_err()
+                    {
+                        break;
+                    }
                 }
                 NetCommand::SendVoiceDatagram(payload) => {
                     if let Ok(sealed) = w_key.seal_aad(AAD_VOICE, &payload) {
-                        let _ = w_conn.send_datagram(Bytes::from(sealed));
+                        if w_conn.max_datagram_size().map(|m| sealed.len() <= m).unwrap_or(true) {
+                            let _ = w_conn.send_datagram(Bytes::from(sealed));
+                        }
                     }
                 }
                 NetCommand::SendVideoFrame { header, data } => {
@@ -1518,7 +1793,9 @@ pub async fn join_room(invite_code: String, nickname: String) -> Result<RoomHand
                         frame_buf.extend_from_slice(&hdr_bytes);
                         frame_buf.extend_from_slice(&data);
                         if let Ok(sealed) = w_key.seal_aad(AAD_VIDEO, &frame_buf) {
-                            vid_q.push(header.is_keyframe, Bytes::from(sealed));
+                            if sealed.len() <= MAX_VIDEO_FRAME_BYTES {
+                                vid_q.push(header.is_keyframe, Bytes::from(sealed));
+                            }
                         }
                     }
                 }
@@ -1560,7 +1837,7 @@ mod tests {
 
         client
             .cmd_tx
-            .send(NetCommand::SendChat {
+            .try_send(NetCommand::SendChat {
                 text: "Привет по QUIC P2P!".into(),
                 target_peer_id: None,
                 reply_to: None,
@@ -1584,8 +1861,8 @@ mod tests {
         }
         assert!(received, "Host did not receive E2EE P2P chat message");
 
-        let _ = client.cmd_tx.send(NetCommand::Disconnect);
-        let _ = host.cmd_tx.send(NetCommand::Disconnect);
+        let _ = client.cmd_tx.try_send(NetCommand::Disconnect);
+        let _ = host.cmd_tx.try_send(NetCommand::Disconnect);
     }
 
     #[tokio::test]
@@ -1607,11 +1884,11 @@ mod tests {
         };
 
         // 1) Host announces stream -> Client subscribes -> Host sends keyframe -> Client receives
-        host.cmd_tx.send(NetCommand::AnnounceStream(Some(meta.clone()))).unwrap();
+        host.cmd_tx.try_send(NetCommand::AnnounceStream(Some(meta.clone()))).unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
         client
             .cmd_tx
-            .send(NetCommand::SubscribeStream {
+            .try_send(NetCommand::SubscribeStream {
                 streamer_id: host.my_peer_id.clone(),
                 watch: true,
             })
@@ -1627,7 +1904,7 @@ mod tests {
             payload_len: 16,
         };
         host.cmd_tx
-            .send(NetCommand::SendVideoFrame {
+            .try_send(NetCommand::SendVideoFrame {
                 header: hdr1,
                 data: Bytes::from_static(&[0, 0, 0, 1, 0x65, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]),
             })
@@ -1648,10 +1925,10 @@ mod tests {
         assert!(client_got, "Client did not receive Host video frame");
 
         // 2) Client announces stream -> Host subscribes -> Client sends keyframe -> Host receives
-        client.cmd_tx.send(NetCommand::AnnounceStream(Some(meta))).unwrap();
+        client.cmd_tx.try_send(NetCommand::AnnounceStream(Some(meta))).unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
         host.cmd_tx
-            .send(NetCommand::SubscribeStream {
+            .try_send(NetCommand::SubscribeStream {
                 streamer_id: client.my_peer_id.clone(),
                 watch: true,
             })
@@ -1668,7 +1945,7 @@ mod tests {
         };
         client
             .cmd_tx
-            .send(NetCommand::SendVideoFrame {
+            .try_send(NetCommand::SendVideoFrame {
                 header: hdr2,
                 data: Bytes::from_static(&[0, 0, 0, 1, 0x65, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]),
             })
@@ -1688,7 +1965,7 @@ mod tests {
         }
         assert!(host_got, "Host did not receive Client video frame");
 
-        let _ = client.cmd_tx.send(NetCommand::Disconnect);
-        let _ = host.cmd_tx.send(NetCommand::Disconnect);
+        let _ = client.cmd_tx.try_send(NetCommand::Disconnect);
+        let _ = host.cmd_tx.try_send(NetCommand::Disconnect);
     }
 }

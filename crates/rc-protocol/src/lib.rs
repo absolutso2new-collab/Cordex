@@ -9,10 +9,16 @@ pub const CORDEX_ALPN: &[u8] = b"cordex/v1";
 /// Maximum control frame size (24 MiB) to allow inline photos, voice notes, and files.
 pub const MAX_CONTROL_FRAME_BYTES: usize = 24 * 1024 * 1024;
 
-/// Maximum chat text length in UTF-8 bytes.
+/// Maximum base64-encoded attachment payload size (22 MiB).
+pub const MAX_ATTACHMENT_B64_BYTES: usize = 22 * 1024 * 1024;
+
+/// Maximum encrypted video frame size (4 MiB).
+pub const MAX_VIDEO_FRAME_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum chat text length in Unicode scalar values.
 pub const MAX_CHAT_LEN: usize = 4096;
 
-/// Maximum nickname length in UTF-8 bytes.
+/// Maximum nickname length in Unicode scalar values.
 pub const MAX_NICK_LEN: usize = 32;
 
 /// Maximum file chunk size (256 KiB).
@@ -164,7 +170,7 @@ impl TryFrom<u8> for DatagramKind {
     }
 }
 
-/// Compact header for voice datagrams (16 bytes overhead).
+/// Compact header for voice datagrams (14 bytes overhead).
 #[derive(Debug, Clone, Copy)]
 pub struct VoicePacketHeader {
     pub kind: DatagramKind,
@@ -237,7 +243,7 @@ pub fn decode_control(payload: &[u8]) -> Result<ControlMsg, ProtocolError> {
     }
     Ok(bincode::DefaultOptions::new()
         .with_fixint_encoding()
-        .allow_trailing_bytes()
+        .reject_trailing_bytes()
         .with_limit(MAX_CONTROL_FRAME_BYTES as u64)
         .deserialize(payload)?)
 }

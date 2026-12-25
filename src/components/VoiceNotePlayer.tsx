@@ -17,7 +17,10 @@ function fmtSec(sec: number): string {
   return `${m}:${r.toString().padStart(2, "0")}`;
 }
 
+const MAX_VOICE_B64 = 4 * 1024 * 1024;
+
 function base64ToBlobUrl(b64: string, mime: string): string {
+  if (!b64 || b64.length > MAX_VOICE_B64) return "";
   try {
     const safeMime = SAFE_AUDIO_MIME.test(mime) ? mime : "audio/webm";
     const bin = atob(b64);
@@ -33,6 +36,7 @@ function base64ToBlobUrl(b64: string, mime: string): string {
 
 export function VoiceNotePlayer({ mime, dataB64, durationMs }: Props) {
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const blobUrlRef = useRef<string>("");
   const totalRef = useRef((durationMs ?? 0) / 1000);
   const [blobUrl, setBlobUrl] = useState<string>("");
   const [playing, setPlaying] = useState(false);
@@ -40,13 +44,21 @@ export function VoiceNotePlayer({ mime, dataB64, durationMs }: Props) {
   const [current, setCurrent] = useState(0);
   const [total, setTotal] = useState((durationMs ?? 0) / 1000);
 
+  // Reset state & revoke previous blob when message props change; decode lazily on Play
   useEffect(() => {
-    const url = base64ToBlobUrl(dataB64, mime);
-    setBlobUrl(url);
+    totalRef.current = (durationMs ?? 0) / 1000;
+    setTotal((durationMs ?? 0) / 1000);
+    setCurrent(0);
+    setProgress(0);
+    setPlaying(false);
+    setBlobUrl("");
     return () => {
-      URL.revokeObjectURL(url);
+      if (blobUrlRef.current) {
+        URL.revokeObjectURL(blobUrlRef.current);
+        blobUrlRef.current = "";
+      }
     };
-  }, [dataB64, mime]);
+  }, [dataB64, mime, durationMs]);
 
   useEffect(() => {
     const el = audioRef.current;
@@ -84,12 +96,20 @@ export function VoiceNotePlayer({ mime, dataB64, durationMs }: Props) {
 
   const toggle = () => {
     const el = audioRef.current;
-    if (!el || !blobUrl) return;
+    if (!el) return;
     if (playing) {
       el.pause();
-    } else {
-      el.play().catch(() => {});
+      return;
     }
+    let url = blobUrlRef.current;
+    if (!url) {
+      url = base64ToBlobUrl(dataB64, mime);
+      if (!url) return;
+      blobUrlRef.current = url;
+      setBlobUrl(url);
+      el.src = url;
+    }
+    el.play().catch(() => {});
   };
 
   return (

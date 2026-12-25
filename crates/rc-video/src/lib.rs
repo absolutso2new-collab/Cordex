@@ -438,7 +438,7 @@ impl ScreenStreamer {
                             "-bf".into(),
                             "0".into(),
                             "-idr_interval".into(),
-                            "1".into(),
+                            "0".into(),
                             "-g".into(),
                             gop,
                         ]);
@@ -488,10 +488,9 @@ impl ScreenStreamer {
                     }
                 }
                 if stop_clone.load(Ordering::SeqCst) {
-                    if let Ok(mut g) = child_slot.lock() {
-                        if let Some(mut c) = g.take() {
-                            let _ = c.start_kill();
-                        }
+                    let old_c = child_slot.lock().ok().and_then(|mut g| g.take());
+                    if let Some(mut c) = old_c {
+                        let _ = c.kill().await;
                     }
                     break;
                 }
@@ -500,6 +499,54 @@ impl ScreenStreamer {
                 let mut acc = Vec::with_capacity(256 * 1024);
                 let mut last_sps: Option<Vec<u8>> = None;
                 let mut last_pps: Option<Vec<u8>> = None;
+                let mut au_buf: Vec<u8> = Vec::with_capacity(128 * 1024);
+                let mut au_is_idr = false;
+                let mut au_has_vcl = false;
+
+                let mut flush_au = |au_buf: &mut Vec<u8>,
+                                    au_is_idr: &mut bool,
+                                    au_has_vcl: &mut bool,
+                                    last_sps: &Option<Vec<u8>>,
+                                    last_pps: &Option<Vec<u8>>| {
+                    if !*au_has_vcl || au_buf.is_empty() {
+                        au_buf.clear();
+                        *au_is_idr = false;
+                        *au_has_vcl = false;
+                        return;
+                    }
+                    if *au_is_idr && (last_sps.is_none() || last_pps.is_none()) {
+                        au_buf.clear();
+                        *au_is_idr = false;
+                        *au_has_vcl = false;
+                        return;
+                    }
+                    let payload = if *au_is_idr {
+                        let sps = last_sps.as_ref().unwrap();
+                        let pps = last_pps.as_ref().unwrap();
+                        let mut full = Vec::with_capacity(sps.len() + pps.len() + au_buf.len());
+                        full.extend_from_slice(sps);
+                        full.extend_from_slice(pps);
+                        full.extend_from_slice(au_buf);
+                        Bytes::from(full)
+                    } else {
+                        Bytes::copy_from_slice(au_buf)
+                    };
+                    let is_idr = *au_is_idr;
+                    au_buf.clear();
+                    *au_is_idr = false;
+                    *au_has_vcl = false;
+
+                    frame_id = frame_id.wrapping_add(1);
+                    let header = VideoFrameHeader {
+                        streamer_short,
+                        frame_id,
+                        timestamp_us: start_ts.elapsed().as_micros() as u64,
+                        is_keyframe: is_idr,
+                        codec: VideoCodec::H264,
+                        payload_len: payload.len() as u32,
+                    };
+                    on_frame(header, payload);
+                };
 
                 while !stop_clone.load(Ordering::SeqCst)
                     && viewers_clone.load(Ordering::Relaxed) > 0
@@ -512,7 +559,26 @@ impl ScreenStreamer {
                             continue;
                         }
                         res = stdout.read(&mut read_buf) => match res {
-                            Ok(0) => break,
+                            Ok(0) => {
+                                // Drain trailing NAL unit remaining in accumulator on EOF
+                                if let Some((pos, sc_len)) = find_start_code(&acc, 0) {
+                                    let nal = acc[pos..].to_vec();
+                                    let nal_type = nal.get(sc_len).copied().unwrap_or(0) & 0x1F;
+                                    if matches!(nal_type, 1 | 5) {
+                                        let new_pic = nal.get(sc_len + 1).map(|b| (b & 0x80) != 0).unwrap_or(true);
+                                        if au_has_vcl && new_pic {
+                                            flush_au(&mut au_buf, &mut au_is_idr, &mut au_has_vcl, &last_sps, &last_pps);
+                                        }
+                                        au_buf.extend_from_slice(&nal);
+                                        au_has_vcl = true;
+                                        if nal_type == 5 {
+                                            au_is_idr = true;
+                                        }
+                                    }
+                                    flush_au(&mut au_buf, &mut au_is_idr, &mut au_has_vcl, &last_sps, &last_pps);
+                                }
+                                break;
+                            }
                             Ok(n) => n,
                             Err(_) => break,
                         }
@@ -520,50 +586,53 @@ impl ScreenStreamer {
 
                     if acc.len() + n > 8 * 1024 * 1024 {
                         acc.clear();
+                        au_buf.clear();
+                        au_has_vcl = false;
+                        au_is_idr = false;
                     }
                     acc.extend_from_slice(&read_buf[..n]);
 
-                    while let Some((nal, nal_type)) = pop_next_nal(&mut acc) {
+                    while let Some((nal, nal_type, sc_len)) = pop_next_nal(&mut acc) {
                         match nal_type {
+                            6 | 9 => {
+                                if au_has_vcl {
+                                    flush_au(&mut au_buf, &mut au_is_idr, &mut au_has_vcl, &last_sps, &last_pps);
+                                }
+                                continue;
+                            }
                             7 => {
+                                if au_has_vcl {
+                                    flush_au(&mut au_buf, &mut au_is_idr, &mut au_has_vcl, &last_sps, &last_pps);
+                                }
                                 last_sps = Some(nal);
                                 continue;
                             }
                             8 => {
+                                if au_has_vcl {
+                                    flush_au(&mut au_buf, &mut au_is_idr, &mut au_has_vcl, &last_sps, &last_pps);
+                                }
                                 last_pps = Some(nal);
                                 continue;
                             }
-                            // Only pass VCL slices (1 = non-IDR, 5 = IDR) to WebCodecs
-                            1 | 5 => {}
+                            // Group multi-slice VCL NALs into a single Access Unit for WebCodecs
+                            1 | 5 => {
+                                let first_mb_zero = nal
+                                    .get(sc_len + 1)
+                                    .map(|b| (b & 0x80) != 0)
+                                    .unwrap_or(true);
+                                if au_has_vcl && first_mb_zero {
+                                    flush_au(&mut au_buf, &mut au_is_idr, &mut au_has_vcl, &last_sps, &last_pps);
+                                }
+                                if au_buf.len() + nal.len() <= 4 * 1024 * 1024 {
+                                    au_buf.extend_from_slice(&nal);
+                                    au_has_vcl = true;
+                                    if nal_type == 5 {
+                                        au_is_idr = true;
+                                    }
+                                }
+                            }
                             _ => continue,
                         }
-
-                        let is_idr = nal_type == 5;
-                        if is_idr && (last_sps.is_none() || last_pps.is_none()) {
-                            continue;
-                        }
-                        let payload = if is_idr {
-                            let sps = last_sps.as_ref().unwrap();
-                            let pps = last_pps.as_ref().unwrap();
-                            let mut full = Vec::with_capacity(sps.len() + pps.len() + nal.len());
-                            full.extend_from_slice(sps);
-                            full.extend_from_slice(pps);
-                            full.extend_from_slice(&nal);
-                            Bytes::from(full)
-                        } else {
-                            Bytes::from(nal)
-                        };
-
-                        frame_id = frame_id.wrapping_add(1);
-                        let header = VideoFrameHeader {
-                            streamer_short,
-                            frame_id,
-                            timestamp_us: start_ts.elapsed().as_micros() as u64,
-                            is_keyframe: is_idr,
-                            codec: VideoCodec::H264,
-                            payload_len: payload.len() as u32,
-                        };
-                        on_frame(header, payload);
                     }
                 }
 
@@ -578,14 +647,14 @@ impl ScreenStreamer {
                 {
                     if launch_ts.elapsed() < Duration::from_secs(2) {
                         fast_failures += 1;
-                        if active_vendor != GpuVendor::Cpu {
-                            warn!("HW encoder failed, falling back to CPU libx264");
-                            active_vendor = GpuVendor::Cpu;
-                            continue;
-                        }
                         if use_ddagrab && safe_window_title.is_none() {
                             warn!("ddagrab exited immediately, falling back to gdigrab");
                             use_ddagrab = false;
+                            continue;
+                        }
+                        if active_vendor != GpuVendor::Cpu {
+                            warn!("HW encoder failed, falling back to CPU libx264");
+                            active_vendor = GpuVendor::Cpu;
                             continue;
                         }
                         if fast_failures >= 5 {
@@ -616,8 +685,8 @@ impl ScreenStreamer {
 }
 
 /// Extract one complete Annex-B NAL unit when the following start code is present.
-/// Returns `(nal_with_start_code, nal_unit_type)`.
-fn pop_next_nal(buf: &mut Vec<u8>) -> Option<(Vec<u8>, u8)> {
+/// Returns `(nal_with_start_code, nal_unit_type, start_code_len)`.
+fn pop_next_nal(buf: &mut Vec<u8>) -> Option<(Vec<u8>, u8, usize)> {
     let first = find_start_code(buf, 0)?;
     if first.0 > 0 {
         buf.drain(..first.0);
@@ -626,7 +695,7 @@ fn pop_next_nal(buf: &mut Vec<u8>) -> Option<(Vec<u8>, u8)> {
     let nal: Vec<u8> = buf.drain(..second.0).collect();
     let header_byte = nal.get(first.1).copied().unwrap_or(0);
     let nal_type = header_byte & 0x1F;
-    Some((nal, nal_type))
+    Some((nal, nal_type, first.1))
 }
 
 fn find_start_code(buf: &[u8], from: usize) -> Option<(usize, usize)> {

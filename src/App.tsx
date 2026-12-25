@@ -120,7 +120,11 @@ function capMessageAttachments(list: ChatMessage[]): ChatMessage[] {
     const att = out[i].attachment;
     if (att) {
       total -= att.data_b64.length;
-      out[i] = { ...out[i], attachment: null };
+      out[i] = {
+        ...out[i],
+        text: out[i].text || "[вложение выгружено]",
+        attachment: null,
+      };
     }
   }
   return out;
@@ -164,7 +168,7 @@ export default function App() {
 
   const [recording, setRecording] = useState(false);
   const [recSec, setRecSec] = useState(0);
-  const startingRecRef = useRef(false);
+  const recReqIdRef = useRef(0);
   const recorderRef = useRef<MediaRecorder | null>(null);
   const recChunksRef = useRef<Blob[]>([]);
   const recStartRef = useRef<number>(0);
@@ -175,6 +179,9 @@ export default function App() {
   const [showMembers, setShowMembers] = useState(true);
   const [inVoice, setInVoice] = useState(false);
   const voiceBusyRef = useRef(false);
+  const voiceOpIdRef = useRef(0);
+  const audioSyncingRef = useRef(false);
+  const audioDirtyRef = useRef(false);
   const [activeDmPeerId, setActiveDmPeerId] = useState<string | null>(null);
   const activeDmPeerIdRef = useRef<string | null>(null);
   const [unreadDms, setUnreadDms] = useState<Record<string, number>>({});
@@ -187,6 +194,7 @@ export default function App() {
   const [isStreaming, setIsStreaming] = useState(false);
   const [startingShare, setStartingShare] = useState(false);
   const startingShareRef = useRef(false);
+  const shareOpIdRef = useRef(0);
   const [shareModal, setShareModal] = useState(false);
   const [shareRes, setShareRes] = useState<"1080p" | "1440p" | "4k">("1080p");
   const [shareFps, setShareFps] = useState<30 | 60>(60);
@@ -212,7 +220,7 @@ export default function App() {
   };
 
   const stopRecordingStream = () => {
-    startingRecRef.current = false;
+    recReqIdRef.current++;
     if (recIntervalRef.current) {
       window.clearInterval(recIntervalRef.current);
       recIntervalRef.current = null;
@@ -221,6 +229,7 @@ export default function App() {
     if (mr) {
       mr.onstop = null;
       mr.ondataavailable = null;
+      mr.onerror = null;
       if (mr.state !== "inactive") {
         try {
           mr.stop();
@@ -240,6 +249,7 @@ export default function App() {
     activeDmPeerIdRef.current = id;
     setActiveDmPeerId(id);
     setReplySynced(null);
+    setChatInput("");
     attachReqIdRef.current++;
     setPendingAttachment(null);
     if (id) {
@@ -258,7 +268,9 @@ export default function App() {
     stopRecordingStream();
     attachReqIdRef.current++;
     dragCounterRef.current = 0;
+    voiceOpIdRef.current++;
     voiceBusyRef.current = false;
+    shareOpIdRef.current++;
     startingShareRef.current = false;
     if (copiedTimerRef.current) {
       window.clearTimeout(copiedTimerRef.current);
@@ -321,6 +333,7 @@ export default function App() {
     const bind = async () => {
       const reg = [
         listen<PeerInfo>("cordex://peer-joined", (e) => {
+          if (!roomRef.current) return;
           setPeers((prev) =>
             prev.some((p) => p.peer_id === e.payload.peer_id)
               ? prev.map((p) => (p.peer_id === e.payload.peer_id ? e.payload : p))
@@ -328,14 +341,13 @@ export default function App() {
           );
         }),
         listen<PeerInfo>("cordex://peer-updated", (e) => {
+          if (!roomRef.current) return;
           setPeers((prev) =>
             prev.map((p) => (p.peer_id === e.payload.peer_id ? e.payload : p))
           );
-          if (e.payload.peer_id === roomRef.current?.my_peer_id) {
-            setInVoice(e.payload.in_voice);
-          }
         }),
         listen<string>("cordex://peer-left", (e) => {
+          if (!roomRef.current) return;
           setPeers((prev) => prev.filter((p) => p.peer_id !== e.payload));
           setStreams((prev) => {
             const copy = { ...prev };
@@ -344,9 +356,7 @@ export default function App() {
           });
           setWatchingId((cur) => (cur === e.payload ? null : cur));
           if (activeDmPeerIdRef.current === e.payload) {
-            activeDmPeerIdRef.current = null;
-            setActiveDmPeerId(null);
-            setReplySynced(null);
+            setActiveDmSynced(null);
           }
           setSelectedPeer((cur) => (cur === e.payload ? null : cur));
           setPeerVolumes((prev) => {
@@ -363,6 +373,7 @@ export default function App() {
           });
         }),
         listen<ChatMessage>("cordex://chat", (e) => {
+          if (!roomRef.current) return;
           setMessages((prev) => capMessageAttachments([...prev.slice(-199), e.payload]));
           const myId = roomRef.current?.my_peer_id;
           if (
@@ -385,6 +396,7 @@ export default function App() {
           }
         }),
         listen<{ peer_id: string; meta: StreamMeta | null }>("cordex://stream-announced", (e) => {
+          if (!roomRef.current) return;
           setStreams((prev) => {
             const copy = { ...prev };
             if (e.payload.meta) copy[e.payload.peer_id] = e.payload.meta;
@@ -399,9 +411,11 @@ export default function App() {
           }
         }),
         listen<{ speaking: boolean; level: number }>("cordex://mic-telemetry", (e) => {
+          if (!roomRef.current) return;
           setMicLevel(e.payload.level);
         }),
         listen<string>("cordex://disconnected", (e) => {
+          if (!roomRef.current) return;
           resetRoomState();
           setError(e.payload);
         }),
@@ -491,10 +505,17 @@ export default function App() {
     const next = { ...audioRef.current, ...patch };
     audioRef.current = next;
     setAudio(next);
+    // Coalesce rapid audio updates (VAD slider / PTT) so out-of-order IPC cannot overwrite state
+    audioDirtyRef.current = true;
+    if (audioSyncingRef.current) return;
+    audioSyncingRef.current = true;
     try {
-      await invoke("cmd_update_audio", { settings: next });
-    } catch {
-      // ignore
+      while (audioDirtyRef.current) {
+        audioDirtyRef.current = false;
+        await invoke("cmd_update_audio", { settings: audioRef.current }).catch(() => {});
+      }
+    } finally {
+      audioSyncingRef.current = false;
     }
   };
 
@@ -564,7 +585,7 @@ export default function App() {
       roomRef.current = snap;
       setRoom(snap);
       setPeers(snap.peers);
-      setMessages(snap.messages);
+      setMessages(capMessageAttachments(snap.messages));
       saveRecentRoom(snap.room_name, snap.invite_code);
     } catch (e) {
       setError(String(e));
@@ -595,7 +616,7 @@ export default function App() {
       roomRef.current = snap;
       setRoom(snap);
       setPeers(snap.peers);
-      setMessages(snap.messages);
+      setMessages(capMessageAttachments(snap.messages));
     } catch (e) {
       setError(String(e));
     } finally {
@@ -605,7 +626,6 @@ export default function App() {
   };
 
   const handleLeave = async () => {
-    if (busyRef.current) return;
     await invoke("cmd_leave_room").catch(() => {});
     resetRoomState();
     setError(null);
@@ -614,25 +634,30 @@ export default function App() {
   const toggleVoiceCall = async () => {
     if (voiceBusyRef.current || !roomRef.current) return;
     voiceBusyRef.current = true;
+    const opId = ++voiceOpIdRef.current;
     const startCode = roomRef.current.invite_code;
     setError(null);
     try {
       if (inVoice) {
         await invoke("cmd_leave_voice").catch(() => {});
-        if (roomRef.current?.invite_code === startCode) {
+        if (voiceOpIdRef.current === opId && roomRef.current?.invite_code === startCode) {
           setInVoice(false);
           setMicLevel(0);
         }
       } else {
         await invoke("cmd_join_voice");
-        if (roomRef.current?.invite_code === startCode) {
+        if (voiceOpIdRef.current === opId && roomRef.current?.invite_code === startCode) {
           setInVoice(true);
         }
       }
     } catch (e) {
-      setError(String(e));
+      if (voiceOpIdRef.current === opId && roomRef.current?.invite_code === startCode) {
+        setError(String(e));
+      }
     } finally {
-      voiceBusyRef.current = false;
+      if (voiceOpIdRef.current === opId) {
+        voiceBusyRef.current = false;
+      }
     }
   };
 
@@ -701,12 +726,13 @@ export default function App() {
       }
       return;
     }
-    if (startingRecRef.current || !roomRef.current) return;
-    startingRecRef.current = true;
+    if (recorderRef.current || !roomRef.current) return;
+    const reqId = ++recReqIdRef.current;
+    const startRoomCode = roomRef.current.invite_code;
     let stream: MediaStream | null = null;
     try {
       stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      if (!startingRecRef.current || !roomRef.current) {
+      if (reqId !== recReqIdRef.current || roomRef.current?.invite_code !== startRoomCode) {
         stream.getTracks().forEach((t) => t.stop());
         return;
       }
@@ -719,7 +745,6 @@ export default function App() {
         ? new MediaRecorder(stream, { mimeType: mime })
         : new MediaRecorder(stream);
       const actualMime = mr.mimeType || mime || "audio/webm";
-      const startRoomCode = roomRef.current.invite_code;
       const startTargetPeerId = activeDmPeerIdRef.current;
       const startReplyId = replyToRef.current?.id ?? null;
       recChunksRef.current = [];
@@ -784,8 +809,9 @@ export default function App() {
       }, 250);
     } catch {
       if (stream) stream.getTracks().forEach((t) => t.stop());
-      startingRecRef.current = false;
-      setError("Нет доступа к микрофону для записи голосового");
+      if (reqId === recReqIdRef.current) {
+        setError("Нет доступа к микрофону для записи голосового");
+      }
     }
   };
 
@@ -854,6 +880,7 @@ export default function App() {
   const startShare = async () => {
     if (startingShareRef.current || !roomRef.current) return;
     startingShareRef.current = true;
+    const opId = ++shareOpIdRef.current;
     const startRoomCode = roomRef.current.invite_code;
     setError(null);
     setStartingShare(true);
@@ -879,10 +906,14 @@ export default function App() {
       setStreams((prev) => ({ ...prev, [activeRoom.my_peer_id]: meta }));
       setWatchingId(activeRoom.my_peer_id);
     } catch (e) {
-      setError(String(e));
+      if (shareOpIdRef.current === opId && roomRef.current?.invite_code === startRoomCode) {
+        setError(String(e));
+      }
     } finally {
-      startingShareRef.current = false;
-      setStartingShare(false);
+      if (shareOpIdRef.current === opId) {
+        startingShareRef.current = false;
+        setStartingShare(false);
+      }
     }
   };
 
@@ -1372,9 +1403,11 @@ export default function App() {
                 onDragOver={(e) => {
                   e.preventDefault();
                 }}
-                onDragLeave={() => {
-                  dragCounterRef.current = Math.max(0, dragCounterRef.current - 1);
-                  if (dragCounterRef.current === 0) setDragOver(false);
+                onDragLeave={(e) => {
+                  if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                    dragCounterRef.current = 0;
+                    setDragOver(false);
+                  }
                 }}
                 onDrop={handleDrop}
               >
@@ -1519,7 +1552,7 @@ export default function App() {
                         ) : (
                           <FileText size={16} />
                         )}
-                        <span>{pendingAttachment.name}</span>
+                        <span className="file-name">{pendingAttachment.name}</span>
                         <span className="mono-stat">
                           {formatBytes(pendingAttachment.size)}
                         </span>
@@ -1710,11 +1743,18 @@ export default function App() {
 
       {/* Screen share modal */}
       {shareModal && (
-        <div className="modal-backdrop" onClick={() => setShareModal(false)}>
+        <div
+          className="modal-backdrop"
+          onClick={() => !startingShareRef.current && setShareModal(false)}
+        >
           <div className="modal-card" onClick={(e) => e.stopPropagation()}>
             <div className="modal-head">
               <h3>Демонстрация экрана</h3>
-              <button className="icon-btn" onClick={() => setShareModal(false)}>
+              <button
+                className="icon-btn"
+                disabled={startingShare}
+                onClick={() => !startingShareRef.current && setShareModal(false)}
+              >
                 <X size={14} />
               </button>
             </div>
@@ -1876,7 +1916,12 @@ export default function App() {
       {roomModalOpen && (
         <div
           className="modal-backdrop"
-          onClick={() => !busy && setRoomModalOpen(false)}
+          onClick={() => {
+            if (!busy) {
+              setRoomModalOpen(false);
+              setError(null);
+            }
+          }}
         >
           <div className="modal-card" onClick={(e) => e.stopPropagation()}>
             <div className="modal-head">
@@ -1884,7 +1929,10 @@ export default function App() {
               <button
                 className="icon-btn"
                 disabled={busy}
-                onClick={() => setRoomModalOpen(false)}
+                onClick={() => {
+                  setRoomModalOpen(false);
+                  setError(null);
+                }}
               >
                 <X size={14} />
               </button>
@@ -1892,6 +1940,7 @@ export default function App() {
             <div className="tabs">
               <button
                 className={`tab-btn ${mode === "create" ? "active" : ""}`}
+                disabled={busy}
                 onClick={() => {
                   setMode("create");
                   setError(null);
@@ -1901,6 +1950,7 @@ export default function App() {
               </button>
               <button
                 className={`tab-btn ${mode === "join" ? "active" : ""}`}
+                disabled={busy}
                 onClick={() => {
                   setMode("join");
                   setError(null);
@@ -1916,6 +1966,7 @@ export default function App() {
                   className="input"
                   value={roomName}
                   maxLength={40}
+                  disabled={busy}
                   onChange={(e) => setRoomName(e.target.value)}
                   onKeyDown={(e) =>
                     e.key === "Enter" && !e.nativeEvent.isComposing && handleEnterRoom()
@@ -1929,6 +1980,7 @@ export default function App() {
                 <input
                   className="input mono"
                   value={joinCode}
+                  disabled={busy}
                   onChange={(e) => setJoinCode(e.target.value)}
                   onKeyDown={(e) =>
                     e.key === "Enter" && !e.nativeEvent.isComposing && handleEnterRoom()
@@ -1971,7 +2023,7 @@ export default function App() {
           )}
           <span>{audio.noise_suppression ? "RNNoise ON" : "RNNoise OFF"}</span>
         </div>
-        <div>v1.2.1 / P2P / w3ritt</div>
+        <div>v1.2.2 / P2P / w3ritt</div>
       </footer>
     </div>
   );

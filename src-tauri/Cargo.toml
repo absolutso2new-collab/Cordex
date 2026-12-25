@@ -12,17 +12,11 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 rc-protocol.workspace = true
-rc-crypto.workspace = true
 rc-net.workspace = true
 rc-audio.workspace = true
 rc-video.workspace = true
 tauri = { version = "2", features = [] }
-tauri-plugin-dialog = "2"
 serde.workspace = true
-serde_json.workspace = true
 tokio.workspace = true
-anyhow.workspace = true
-tracing.workspace = true
 tracing-subscriber.workspace = true
-bytes.workspace = true
 base64.workspace = true

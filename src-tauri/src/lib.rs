@@ -52,26 +52,29 @@ struct MicTelemetryPayload {
 struct ActiveSession {
     session_id: u64,
     voice_gen: u64,
-    cmd_tx: mpsc::UnboundedSender<NetCommand>,
+    stream_gen: u64,
+    cmd_tx: mpsc::Sender<NetCommand>,
     my_peer_id: String,
-    voice: Option<VoiceEngine>,
+    voice: Option<Arc<VoiceEngine>>,
     in_voice: bool,
     peer_volumes: HashMap<String, f32>,
     streamer: Option<ScreenStreamer>,
     audio_settings: AudioSettings,
     is_streaming: bool,
     local_preview: Arc<AtomicBool>,
+    watching_peer: Arc<Mutex<Option<String>>>,
     remote_viewers: u32,
 }
 
 impl ActiveSession {
     fn shutdown(&mut self) {
         self.local_preview.store(false, Ordering::Relaxed);
+        *self.watching_peer.lock().unwrap_or_else(|e| e.into_inner()) = None;
         if let Some(s) = self.streamer.take() {
             s.stop();
         }
         self.voice.take();
-        let _ = self.cmd_tx.send(NetCommand::Disconnect);
+        let _ = self.cmd_tx.try_send(NetCommand::Disconnect);
     }
 
     fn sync_viewer_count(&self) {
@@ -85,8 +88,9 @@ impl ActiveSession {
 struct AppState {
     video_caps: Mutex<VideoCapabilities>,
     session: Arc<Mutex<Option<ActiveSession>>>,
+    active_session_id: Arc<AtomicU64>,
     next_session_id: AtomicU64,
-    connect_gen: AtomicU64,
+    connect_gen: Arc<AtomicU64>,
     default_audio: Mutex<AudioSettings>,
 }
 
@@ -131,20 +135,25 @@ async fn cmd_join_room(
 }
 
 fn cleanup_session(state: &AppState) {
-    let prev = state
-        .session
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take();
+    let prev = {
+        let mut g = state.session.lock().unwrap_or_else(|e| e.into_inner());
+        state.active_session_id.store(0, Ordering::SeqCst);
+        g.take()
+    };
     if let Some(mut s) = prev {
         s.shutdown();
     }
 }
 
-fn cleanup_session_if_id(session_arc: &Arc<Mutex<Option<ActiveSession>>>, target_id: u64) -> bool {
+fn cleanup_session_if_id(
+    session_arc: &Arc<Mutex<Option<ActiveSession>>>,
+    active_sid: &Arc<AtomicU64>,
+    target_id: u64,
+) -> bool {
     let prev = {
         let mut g = session_arc.lock().unwrap_or_else(|e| e.into_inner());
         if g.as_ref().map(|s| s.session_id) == Some(target_id) {
+            active_sid.store(0, Ordering::SeqCst);
             g.take()
         } else {
             None
@@ -165,7 +174,7 @@ async fn attach_room_session(
     gen: u64,
 ) -> Result<RoomSnapshotPayload, String> {
     if state.connect_gen.load(Ordering::SeqCst) != gen {
-        let _ = handle.cmd_tx.send(NetCommand::Disconnect);
+        let _ = handle.cmd_tx.try_send(NetCommand::Disconnect);
         return Err("Подключение отменено".into());
     }
     let snapshot = match tokio::time::timeout(Duration::from_secs(5), handle.event_rx.recv()).await
@@ -186,7 +195,7 @@ async fn attach_room_session(
             messages,
         },
         _ => {
-            let _ = handle.cmd_tx.send(NetCommand::Disconnect);
+            let _ = handle.cmd_tx.try_send(NetCommand::Disconnect);
             return Err("Не удалось получить состояние комнаты".into());
         }
     };
@@ -200,15 +209,19 @@ async fn attach_room_session(
     // Do NOT auto-start voice call when entering a room; user joins voice / calls explicitly.
     let sid = state.next_session_id.fetch_add(1, Ordering::SeqCst) + 1;
     let session_arc = state.session.clone();
+    let active_sid = state.active_session_id.clone();
+    let watching_peer = Arc::new(Mutex::new(None::<String>));
     let old_session = {
         let mut g = session_arc.lock().unwrap_or_else(|e| e.into_inner());
         if state.connect_gen.load(Ordering::SeqCst) != gen {
-            let _ = handle.cmd_tx.send(NetCommand::Disconnect);
+            let _ = handle.cmd_tx.try_send(NetCommand::Disconnect);
             return Err("Подключение отменено".into());
         }
+        active_sid.store(sid, Ordering::SeqCst);
         g.replace(ActiveSession {
             session_id: sid,
             voice_gen: 0,
+            stream_gen: 0,
             cmd_tx: handle.cmd_tx.clone(),
             my_peer_id: handle.my_peer_id.clone(),
             voice: None,
@@ -218,6 +231,7 @@ async fn attach_room_session(
             audio_settings,
             is_streaming: false,
             local_preview: Arc::new(AtomicBool::new(false)),
+            watching_peer: watching_peer.clone(),
             remote_viewers: 0,
         })
     };
@@ -225,9 +239,11 @@ async fn attach_room_session(
         old.shutdown();
     }
 
-    // Event pump: resilient to broadcast Lagged errors
+    // Event pump: resilient to broadcast Lagged errors and gated by active_session_id
     let app_ev = app.clone();
     let sess_ev = session_arc.clone();
+    let active_sid_ev = active_sid.clone();
+    let watching_ev = watching_peer.clone();
     let mut rx = handle.event_rx;
     tokio::spawn(async move {
         loop {
@@ -235,12 +251,15 @@ async fn attach_room_session(
                 Ok(e) => e,
                 Err(broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(broadcast::error::RecvError::Closed) => {
-                    if cleanup_session_if_id(&sess_ev, sid) {
+                    if cleanup_session_if_id(&sess_ev, &active_sid_ev, sid) {
                         let _ = app_ev.emit("cordex://disconnected", "Соединение закрыто");
                     }
                     break;
                 }
             };
+            if active_sid_ev.load(Ordering::SeqCst) != sid {
+                break;
+            }
             match ev {
                 NetEvent::PeerJoined(p) => {
                     let _ = app_ev.emit("cordex://peer-joined", p);
@@ -279,12 +298,14 @@ async fn attach_room_session(
                     let _ = app_ev.emit("cordex://viewer-count", count);
                 }
                 NetEvent::VoiceDatagram { payload, .. } => {
-                    if let Ok(g) = sess_ev.lock() {
-                        if let Some(s) = g.as_ref().filter(|s| s.session_id == sid) {
-                            if let Some(v) = s.voice.as_ref() {
-                                v.push_remote_datagram(&payload);
-                            }
-                        }
+                    let voice_arc = {
+                        let g = sess_ev.lock().unwrap_or_else(|e| e.into_inner());
+                        g.as_ref()
+                            .filter(|s| s.session_id == sid)
+                            .and_then(|s| s.voice.clone())
+                    };
+                    if let Some(v) = voice_arc {
+                        v.push_remote_datagram(&payload);
                     }
                 }
                 NetEvent::VideoFrame {
@@ -292,6 +313,15 @@ async fn attach_room_session(
                     header,
                     data,
                 } => {
+                    // Drop unsolicited video frames before base64/IPC encoding
+                    let is_watched = watching_ev
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_deref()
+                        == Some(sender_id.as_str());
+                    if !is_watched {
+                        continue;
+                    }
                     let _ = app_ev.emit(
                         "cordex://video-frame",
                         VideoFramePayload {
@@ -304,7 +334,7 @@ async fn attach_room_session(
                     );
                 }
                 NetEvent::Disconnected { reason } => {
-                    if cleanup_session_if_id(&sess_ev, sid) {
+                    if cleanup_session_if_id(&sess_ev, &active_sid_ev, sid) {
                         let _ = app_ev.emit("cordex://disconnected", reason);
                     }
                     break;
@@ -322,7 +352,7 @@ async fn attach_room_session(
         loop {
             tokio::time::sleep(Duration::from_millis(120)).await;
             let info = {
-                let Ok(g) = sess_mic.lock() else { break };
+                let g = sess_mic.lock().unwrap_or_else(|e| e.into_inner());
                 let Some(s) = g.as_ref().filter(|s| s.session_id == sid) else {
                     break;
                 };
@@ -333,7 +363,7 @@ async fn attach_room_session(
                     .unwrap_or((false, 0.0));
                 if speaking != last_speaking {
                     last_speaking = speaking;
-                    let _ = s.cmd_tx.send(NetCommand::UpdateSelfState {
+                    let _ = s.cmd_tx.try_send(NetCommand::UpdateSelfState {
                         in_voice: s.in_voice,
                         muted: s.audio_settings.muted,
                         deafened: s.audio_settings.deafened,
@@ -383,28 +413,30 @@ async fn cmd_join_voice(state: State<'_, AppState>) -> Result<(), String> {
     };
 
     // Start WASAPI audio streams outside the session Mutex so Tokio workers never block
-    let voice = tokio::task::spawn_blocking(move || {
-        VoiceEngine::start(my_id, audio_cfg, move |pkt| {
-            let _ = tx_voice.send(NetCommand::SendVoiceDatagram(pkt));
+    let voice = Arc::new(
+        tokio::task::spawn_blocking(move || {
+            VoiceEngine::start(my_id, audio_cfg, move |pkt| {
+                let _ = tx_voice.try_send(NetCommand::SendVoiceDatagram(pkt));
+            })
         })
-    })
-    .await
-    .map_err(|e| e.to_string())?
-    .map_err(|e| format!("{e:#}"))?;
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("{e:#}"))?,
+    );
 
     for (pid, vol) in vols {
         voice.set_peer_volume(&pid, vol);
     }
 
-    let stale_voice = {
-        let mut g = state.session.lock().map_err(|_| "Lock error")?;
+    let (stale_voice, latest_vols, latest_audio, attached) = {
+        let mut g = state.session.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(s) = g
             .as_mut()
             .filter(|s| s.session_id == sid && s.voice_gen == vgen)
         {
-            let prev = s.voice.replace(voice);
+            let prev = s.voice.replace(voice.clone());
             s.in_voice = true;
-            let _ = s.cmd_tx.send(NetCommand::UpdateSelfState {
+            let _ = s.cmd_tx.try_send(NetCommand::UpdateSelfState {
                 in_voice: true,
                 muted: s.audio_settings.muted,
                 deafened: s.audio_settings.deafened,
@@ -412,23 +444,31 @@ async fn cmd_join_voice(state: State<'_, AppState>) -> Result<(), String> {
                 streaming: s.is_streaming,
                 priority: if s.audio_settings.priority_speaker { 1 } else { 0 },
             });
-            prev
+            (prev, s.peer_volumes.clone(), s.audio_settings.clone(), true)
         } else {
-            Some(voice)
+            (Some(voice.clone()), HashMap::new(), AudioSettings::default(), false)
         }
     };
     drop(stale_voice);
+    if !attached {
+        return Err("Подключение к голосу отменено".into());
+    }
+    // Reapply any peer_volumes / audio_settings changed while WASAPI was initializing
+    for (pid, vol) in latest_vols {
+        voice.set_peer_volume(&pid, vol);
+    }
+    let _ = tokio::task::spawn_blocking(move || voice.update_settings(latest_audio)).await;
     Ok(())
 }
 
 #[tauri::command]
 fn cmd_leave_voice(state: State<'_, AppState>) -> Result<(), String> {
     let prev = {
-        let mut g = state.session.lock().map_err(|_| "Lock error")?;
+        let mut g = state.session.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(s) = g.as_mut() {
             s.voice_gen += 1;
             s.in_voice = false;
-            let _ = s.cmd_tx.send(NetCommand::UpdateSelfState {
+            let _ = s.cmd_tx.try_send(NetCommand::UpdateSelfState {
                 in_voice: false,
                 muted: s.audio_settings.muted,
                 deafened: s.audio_settings.deafened,
@@ -454,21 +494,27 @@ fn cmd_send_chat(
     reply_to: Option<u64>,
     attachment: Option<ChatAttachment>,
 ) -> Result<(), String> {
+    if text.len() > rc_protocol::MAX_CHAT_LEN * 4 {
+        return Err("Сообщение слишком длинное".into());
+    }
     if let Some(ref att) = attachment {
-        if att.data_b64.len() > rc_protocol::MAX_CONTROL_FRAME_BYTES - 65536 {
+        if att.name.len() > 255 || att.mime.len() > 128 {
+            return Err("Некорректные метаданные файла".into());
+        }
+        if att.data_b64.len() > rc_protocol::MAX_ATTACHMENT_B64_BYTES {
             return Err("Файл превышает допустимый размер".into());
         }
     }
     let g = state.session.lock().unwrap_or_else(|e| e.into_inner());
     let s = g.as_ref().ok_or("Не подключено к комнате")?;
     s.cmd_tx
-        .send(NetCommand::SendChat {
+        .try_send(NetCommand::SendChat {
             text,
             target_peer_id,
             reply_to,
             attachment,
         })
-        .map_err(|_| "Канал закрыт".into())
+        .map_err(|_| "Очередь отправки переполнена или канал закрыт".into())
 }
 
 #[tauri::command]
@@ -509,7 +555,7 @@ fn cmd_save_attachment(
         })
         .collect();
     let trimmed_raw = cleaned.trim_matches(|c| c == '.' || c == ' ');
-    let trimmed: String = if trimmed_raw.chars().count() > 120 {
+    let trimmed_unstripped: String = if trimmed_raw.chars().count() > 120 {
         let p = std::path::Path::new(trimmed_raw);
         let stem: String = p
             .file_stem()
@@ -517,17 +563,31 @@ fn cmd_save_attachment(
             .unwrap_or("file")
             .chars()
             .take(100)
-            .collect();
+            .collect::<String>()
+            .trim_matches(|c| c == '.' || c == ' ')
+            .to_string();
         match p.extension().and_then(|e| e.to_str()) {
             Some(ext) if !ext.is_empty() => {
-                let ext_cut: String = ext.chars().take(16).collect();
-                format!("{stem}.{ext_cut}")
+                let ext_cut: String = ext
+                    .chars()
+                    .take(16)
+                    .collect::<String>()
+                    .trim_matches(|c| c == '.' || c == ' ')
+                    .to_string();
+                if ext_cut.is_empty() {
+                    stem
+                } else {
+                    format!("{stem}.{ext_cut}")
+                }
             }
             _ => stem,
         }
     } else {
         trimmed_raw.to_string()
     };
+    let trimmed = trimmed_unstripped
+        .trim_matches(|c| c == '.' || c == ' ')
+        .to_string();
     let first_seg_upper = trimmed
         .split('.')
         .next()
@@ -537,8 +597,10 @@ fn cmd_save_attachment(
     let is_reserved = matches!(
         first_seg_upper.as_str(),
         "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
-            | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+            | "COM0" | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+            | "COM\u{00B9}" | "COM\u{00B2}" | "COM\u{00B3}"
+            | "LPT0" | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+            | "LPT\u{00B9}" | "LPT\u{00B2}" | "LPT\u{00B3}"
     );
     let safe_name = if trimmed.is_empty() || trimmed == "." || trimmed == ".." || is_reserved {
         "file.bin".to_string()
@@ -602,24 +664,49 @@ fn cmd_save_attachment(
 }
 
 #[tauri::command]
-fn cmd_update_audio(state: State<'_, AppState>, settings: AudioSettings) -> Result<(), String> {
-    if let Ok(mut d) = state.default_audio.lock() {
+async fn cmd_update_audio(
+    state: State<'_, AppState>,
+    mut settings: AudioSettings,
+) -> Result<(), String> {
+    settings.vad_threshold = if settings.vad_threshold.is_finite() {
+        settings.vad_threshold.clamp(0.0, 1.0)
+    } else {
+        0.55
+    };
+    settings.input_gain = if settings.input_gain.is_finite() {
+        settings.input_gain.clamp(0.0, 2.0)
+    } else {
+        1.0
+    };
+    settings.output_gain = if settings.output_gain.is_finite() {
+        settings.output_gain.clamp(0.0, 2.0)
+    } else {
+        1.0
+    };
+    {
+        let mut d = state.default_audio.lock().unwrap_or_else(|e| e.into_inner());
         *d = settings.clone();
     }
-    let mut g = state.session.lock().map_err(|_| "Lock error")?;
-    if let Some(s) = g.as_mut() {
-        s.audio_settings = settings.clone();
-        if let Some(v) = s.voice.as_ref() {
-            v.update_settings(settings.clone());
+    let voice_arc = {
+        let mut g = state.session.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = g.as_mut() {
+            s.audio_settings = settings.clone();
+            let _ = s.cmd_tx.try_send(NetCommand::UpdateSelfState {
+                in_voice: s.in_voice,
+                muted: settings.muted,
+                deafened: settings.deafened,
+                speaking: s.voice.as_ref().map(|v| v.is_speaking()).unwrap_or(false),
+                streaming: s.is_streaming,
+                priority: if settings.priority_speaker { 1 } else { 0 },
+            });
+            s.voice.clone()
+        } else {
+            None
         }
-        let _ = s.cmd_tx.send(NetCommand::UpdateSelfState {
-            in_voice: s.in_voice,
-            muted: settings.muted,
-            deafened: settings.deafened,
-            speaking: s.voice.as_ref().map(|v| v.is_speaking()).unwrap_or(false),
-            streaming: s.is_streaming,
-            priority: if settings.priority_speaker { 1 } else { 0 },
-        });
+    };
+    // Run potential WASAPI hot-swap outside session Mutex on blocking thread
+    if let Some(v) = voice_arc {
+        let _ = tokio::task::spawn_blocking(move || v.update_settings(settings)).await;
     }
     Ok(())
 }
@@ -663,17 +750,20 @@ async fn cmd_start_screen_share(
         .map_err(|_| "Lock error")?;
 
     // Extract session params and detach old streamer outside the lock
-    let (sid, my_id, tx_net, local_preview_flag, prev_streamer) = {
+    let (sid, sgen, my_id, tx_net, local_preview_flag, prev_streamer) = {
         let mut g = state.session.lock().unwrap_or_else(|e| e.into_inner());
         let s = g.as_mut().ok_or("Не подключено к комнате")?;
+        s.stream_gen += 1;
         (
             s.session_id,
+            s.stream_gen,
             s.my_peer_id.clone(),
             s.cmd_tx.clone(),
             s.local_preview.clone(),
             s.streamer.take(),
         )
     };
+    let had_prev = prev_streamer.is_some();
     if let Some(prev) = prev_streamer {
         prev.stop();
     }
@@ -693,8 +783,8 @@ async fn cmd_start_screen_share(
     let my_id_cb = my_id.clone();
     let local_preview_cb = local_preview_flag.clone();
 
-    let streamer = ScreenStreamer::start(caps, cfg, my_id, move |header, data| {
-        let _ = tx_frame.send(NetCommand::SendVideoFrame {
+    let streamer = match ScreenStreamer::start(caps, cfg, my_id, move |header, data| {
+        let _ = tx_frame.try_send(NetCommand::SendVideoFrame {
             header,
             data: data.clone(),
         });
@@ -711,21 +801,44 @@ async fn cmd_start_screen_share(
                 },
             );
         }
-    })
-    .map_err(|e| format!("{e:#}"))?;
+    }) {
+        Ok(st) => st,
+        Err(e) => {
+            if had_prev {
+                let mut g = state.session.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(s) = g.as_mut().filter(|s| s.session_id == sid && s.stream_gen == sgen) {
+                    s.is_streaming = false;
+                    s.local_preview.store(false, Ordering::Relaxed);
+                    let _ = s.cmd_tx.try_send(NetCommand::AnnounceStream(None));
+                    let _ = s.cmd_tx.try_send(NetCommand::UpdateSelfState {
+                        in_voice: s.in_voice,
+                        muted: s.audio_settings.muted,
+                        deafened: s.audio_settings.deafened,
+                        speaking: false,
+                        streaming: false,
+                        priority: if s.audio_settings.priority_speaker { 1 } else { 0 },
+                    });
+                }
+            }
+            return Err(format!("{e:#}"));
+        }
+    };
 
     let meta = streamer.meta();
     let old_streamer = {
         let mut g = state.session.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(s) = g.as_mut().filter(|s| s.session_id == sid) else {
+        let Some(s) = g
+            .as_mut()
+            .filter(|s| s.session_id == sid && s.stream_gen == sgen)
+        else {
             drop(g);
             streamer.stop();
-            return Err("Сессия была закрыта".into());
+            return Err("Трансляция была отменена".into());
         };
         s.is_streaming = true;
         s.local_preview.store(true, Ordering::Relaxed);
-        let _ = s.cmd_tx.send(NetCommand::AnnounceStream(Some(meta.clone())));
-        let _ = s.cmd_tx.send(NetCommand::UpdateSelfState {
+        let _ = s.cmd_tx.try_send(NetCommand::AnnounceStream(Some(meta.clone())));
+        let _ = s.cmd_tx.try_send(NetCommand::UpdateSelfState {
             in_voice: s.in_voice,
             muted: s.audio_settings.muted,
             deafened: s.audio_settings.deafened,
@@ -748,10 +861,11 @@ fn cmd_stop_screen_share(state: State<'_, AppState>) -> Result<(), String> {
     let prev = {
         let mut g = state.session.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(s) = g.as_mut() {
+            s.stream_gen += 1;
             s.is_streaming = false;
             s.local_preview.store(false, Ordering::Relaxed);
-            let _ = s.cmd_tx.send(NetCommand::AnnounceStream(None));
-            let _ = s.cmd_tx.send(NetCommand::UpdateSelfState {
+            let _ = s.cmd_tx.try_send(NetCommand::AnnounceStream(None));
+            let _ = s.cmd_tx.try_send(NetCommand::UpdateSelfState {
                 in_voice: s.in_voice,
                 muted: s.audio_settings.muted,
                 deafened: s.audio_settings.deafened,
@@ -783,8 +897,16 @@ fn cmd_watch_stream(
         s.sync_viewer_count();
         return Ok(());
     }
+    {
+        let mut w = s.watching_peer.lock().unwrap_or_else(|e| e.into_inner());
+        if watch {
+            *w = Some(streamer_id.clone());
+        } else if w.as_deref() == Some(streamer_id.as_str()) {
+            *w = None;
+        }
+    }
     s.cmd_tx
-        .send(NetCommand::SubscribeStream { streamer_id, watch })
+        .try_send(NetCommand::SubscribeStream { streamer_id, watch })
         .map_err(|_| "Канал закрыт".into())
 }
 
@@ -805,15 +927,17 @@ pub fn run() {
     let state = AppState {
         video_caps: Mutex::new(detect_capabilities()),
         session: Arc::new(Mutex::new(None)),
+        active_session_id: Arc::new(AtomicU64::new(0)),
         next_session_id: AtomicU64::new(0),
-        connect_gen: AtomicU64::new(0),
+        connect_gen: Arc::new(AtomicU64::new(0)),
         default_audio: Mutex::new(AudioSettings::default()),
     };
 
     let session_for_close = state.session.clone();
+    let active_sid_for_close = state.active_session_id.clone();
+    let connect_gen_for_close = state.connect_gen.clone();
 
     tauri::Builder::default()
-        .plugin(tauri_plugin_dialog::init())
         .manage(state)
         .invoke_handler(tauri::generate_handler![
             get_system_info,
@@ -833,6 +957,8 @@ pub fn run() {
         ])
         .on_window_event(move |_win, event| {
             if let tauri::WindowEvent::CloseRequested { .. } = event {
+                connect_gen_for_close.fetch_add(1, Ordering::SeqCst);
+                active_sid_for_close.store(0, Ordering::SeqCst);
                 let prev = session_for_close
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
